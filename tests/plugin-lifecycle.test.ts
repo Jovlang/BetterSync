@@ -1,6 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {build} from 'esbuild';
+import {fixture,connection} from './schema5-helpers';
+import {hash} from '../src/paths';
 
 async function plugin() {
   const bundle=await build({entryPoints:['src/main.ts'],bundle:true,write:false,format:'esm',platform:'browser',external:['node:fs/promises'],plugins:[{
@@ -60,6 +62,33 @@ test('startup accepts a fresh installation and valid saved configuration',async(
   }
   assert.equal(p.settings.url,'https://test.invalid');
 });
+test('temporary startup failures retry with backoff until disabled',async t=>{
+  const p=await plugin(),f=await fixture();
+  const secretName='bettersync-'+'a'.repeat(32);
+  p.settings={...connection,password:'',enabled:true};
+  p.encryptionSetup={version:1,binding:hash(connection.url+'\n'+connection.database),
+    vault:f.key.vaultId,secretName,phase:'ready',operation:'join'};
+  p.setupStorage={load:async()=>p.encryptionSetup};
+  p.app.secretStorage={getSecret:(name:string)=>name===secretName?f.code:null,setSecret:()=>assert.fail('No secret should be written by a retry')};
+  p.progressFiles=()=>({load:async()=>undefined});
+  let requests=0;
+  p.http=()=>async()=>{requests++;throw new Error('temporary network failure');};
+  const pending=new Map<number,{run:()=>void;delay:number}>();let id=0;
+  const old=Object.getOwnPropertyDescriptor(globalThis,'window');
+  Object.defineProperty(globalThis,'window',{configurable:true,value:{
+    setTimeout(run:()=>void,delay:number){pending.set(++id,{run,delay});return id;},
+    clearTimeout(timer:number){pending.delete(timer);}
+  }});
+  t.after(()=>{if(old)Object.defineProperty(globalThis,'window',old);else Reflect.deleteProperty(globalThis,'window');});
+  await p.configure({});
+  assert.equal(p.status,'Offline');assert.equal(requests,1);
+  assert.equal(pending.size,1);assert.equal(pending.get(id)!.delay,1000);
+  pending.get(id)!.run();await p.config;
+  assert.equal(requests,2);assert.equal(pending.size,1);assert.equal(pending.get(id)!.delay,2000);
+  await p.configure({enabled:false});
+  assert.equal(pending.size,0);assert.equal(p.status,'Synced');
+});
+
 test('disabling sync stops the engine without accessing an unavailable secret store',async()=>{
   const p=await plugin();let stopped=0;
   p.settings={url:'https://test.invalid',database:'test',username:'test',password:'',passwordSecret:'bettersync-'+'a'.repeat(32),enabled:true};

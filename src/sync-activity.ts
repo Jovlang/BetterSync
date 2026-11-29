@@ -18,7 +18,7 @@ export function activityFailure(error:unknown, attempt?:TransferAttempt):string 
     ? 'Transfer interrupted. Select Retry to resume.'
     : 'Transfer paused after repeated failures. Select Retry to try again.';
   if(error instanceof PersistenceFailure) return 'Could not save sync progress. Check available storage, then select Retry.';
-  if(cause instanceof PendingTransferFailure) return 'The transfer timed out. BetterSync will try again.';
+  if(cause instanceof PendingTransferFailure) return 'A server request timed out or is still pending. BetterSync will retry automatically.';
   if(cause instanceof SyncFailure && cause.kind==='temporary') return 'Could not reach the sync server. BetterSync will try again.';
   if(cause instanceof SyncFailure && cause.kind==='configuration') return 'Sync needs attention. Check the connection and setup, then select Retry.';
   const code=cause && typeof cause==='object' && 'code' in cause ? cause.code : undefined;

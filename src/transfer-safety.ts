@@ -1,22 +1,30 @@
 import {StateStore, PersistenceFailure} from './local-state';
 import {SyncFailure, PendingTransferFailure, type EngineUI} from './types';
+import {nextRetry} from './retry-delay';
 
 /** Body-free write-ahead markers. A process kill cannot run a catch/finally block. */
 export class TransferSafety {
   private current?:string;
   constructor(private store:StateStore, private ui:EngineUI,private backoff=false) {}
   async recover():Promise<void> {
-    let changed=false;
+    let changed=false,interrupted=false;
     for(const attempt of Object.values(this.store.state.transfers??{})) {
-      if(!attempt.active)continue;
+      if(!attempt.active) {
+        // Older versions permanently paused transfers after native timeouts.
+        if(attempt.paused&&attempt.reason==='native-request-pending') {
+          attempt.paused=false;attempt.failures=0;delete attempt.reason;
+          delete attempt.retryAt;delete attempt.networkFailures;changed=true;
+        }
+        continue;
+      }
       if(['chunk-network','manifest-commit'].includes(attempt.stage)&&(attempt.recoveries??0)<1) {
         attempt.recoveries=(attempt.recoveries??0)+1;attempt.active=false;changed=true;continue;
       }
-      attempt.active=false;attempt.paused=true;attempt.reason='interrupted';changed=true;
+      attempt.active=false;attempt.paused=true;attempt.reason='interrupted';changed=true;interrupted=true;
       this.ui.log(`transfer interrupted stage=${attempt.stage} bytes=${attempt.size??'unknown'}`);
     }
     if(changed)await this.store.save();
-    if(Object.values(this.store.state.transfers??{}).some(attempt=>attempt.paused))this.notice();
+    if(interrupted)this.notice();
   }
   private notice() {this.ui.notice('An attachment transfer is paused after failure or interruption. Your local files are kept. Use Retry to try it again. Other files can continue syncing.');}
   async retry():Promise<string[]> {
@@ -57,14 +65,19 @@ export class TransferSafety {
       // Keep the durable active marker if persistence itself is broken.
       if(error instanceof PersistenceFailure)throw error;
       attempt.active=false;
-      // An ordinary offline response completed cleanly; reconnect should resume it.
-      // Native timeouts with a still-live request are classified separately.
-      if(!(error instanceof SyncFailure && error.kind==='temporary' && !(error instanceof PendingTransferFailure)))attempt.failures++;
-      attempt.paused=attempt.failures>=2;
-      attempt.reason=error instanceof PendingTransferFailure?'native-request-pending':error instanceof SyncFailure?error.kind:'operation';
-      if(this.backoff&&error instanceof SyncFailure&&error.kind==='temporary'&&!(error instanceof PendingTransferFailure)) {
-        attempt.networkFailures=Math.min(6,(attempt.networkFailures??0)+1);
-        attempt.retryAt=Date.now()+Math.min(60000,1000*2**(attempt.networkFailures-1));
+      const temporary=error instanceof SyncFailure&&error.kind==='temporary';
+      const timedOut=error instanceof PendingTransferFailure;
+      attempt.reason=timedOut?'native-request-pending':error instanceof SyncFailure?error.kind:'operation';
+      if(temporary) {
+        // A still-settling native request keeps its HTTP slot. Waiting for
+        // that slot is not a local failure and must not trigger a safety pause.
+        if(this.backoff||timedOut) {
+          const retry=nextRetry(attempt.networkFailures);
+          attempt.networkFailures=retry.failures;attempt.retryAt=retry.at;
+        }
+      } else if(!(error instanceof SyncFailure&&error.kind==='configuration')) {
+        delete attempt.retryAt;delete attempt.networkFailures;
+        attempt.paused=++attempt.failures>=2;
       }
       this.ui.log(`transfer failed stage=${attempt.stage} reason=${attempt.reason} attempts=${attempt.failures}`);
       await this.store.save();

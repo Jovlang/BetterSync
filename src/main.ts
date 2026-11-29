@@ -7,7 +7,8 @@ import {hash} from './paths';
 import {defaults, BetterSyncSettings, confirmSetup, encryptionCode, type Settings} from './settings';
 import {SyncEngine} from './sync-engine';
 import {ObsidianVault} from './vault-client';
-import type {LocalSyncState, SyncStatus} from './types';
+import {SyncFailure, type LocalSyncState, type SyncStatus} from './types';
+import {nextRetry} from './retry-delay';
 import {PersistentSetupStorage} from './setup-storage';
 import {EncryptionSetup,generateRecoveryCode,validateConfiguration,type SetupIntent} from './encryption-setup';
 import {ObsidianSecrets} from './obsidian-secrets';
@@ -51,6 +52,7 @@ export default class BetterSync extends Plugin {
   private activity=new SyncActivity();
   private activityModal?:SyncActivityModal;
   private timer?:number;
+  private startupTimer?:number;
   private writes:Promise<void>=Promise.resolve();
   private config:Promise<void>=Promise.resolve();
   private unloaded=false;
@@ -197,9 +199,11 @@ export default class BetterSync extends Plugin {
     await this.config;
     if(this.settings.enabled&&!this.unloaded)await this.configure({});
   }
-  configure(patch:Partial<Settings>):Promise<void> {
+  configure(patch:Partial<Settings>, startupFailures=0):Promise<void> {
+    this.clearStartupRetry();
     const operation=this.config.then(async()=>{
       if(this.unloaded) return;
+      this.clearStartupRetry();
       const settings={...this.settings,...patch};
       // Disable must always stop network activity, even if the secret store is
       // unavailable. Never require a key read to honor the user's stop request.
@@ -265,7 +269,17 @@ export default class BetterSync extends Plugin {
         this.setupIssue();
         await this.engine.start();
         if(!this.unloaded) this.timer=window.setInterval(()=>void this.engine?.tick(),3000);
-      }catch(error){this.setStatus('Sync error');this.setupIssue(error instanceof StateRecoveryRequired?error.message:activityFailure(error));new Notice(error instanceof Error?error.message:'Could not start sync.');}
+      }catch(error){
+        if(this.unloaded)return;
+        if(!this.engine&&error instanceof SyncFailure&&error.kind==='temporary') {
+          const retry=nextRetry(startupFailures);
+          this.setStatus('Offline');this.setupIssue(activityFailure(error));
+          this.startupTimer=window.setTimeout(()=>void this.configure({},retry.failures),retry.delay);
+          return;
+        }
+        this.setStatus('Sync error');this.setupIssue(error instanceof StateRecoveryRequired?error.message:activityFailure(error));
+        new Notice(error instanceof Error?error.message:'Could not start sync.');
+      }
     });
     this.config=operation.catch(()=>{this.setStatus('Sync error');});return this.config;
   }
@@ -275,8 +289,11 @@ export default class BetterSync extends Plugin {
     catch(error){new Notice(error instanceof Error?error.message:'Could not connect to the sync server.');}
   }
   async retry():Promise<void> {if(this.settings.enabled) {if(this.engine)await this.engine.retry();else await this.configure({});}}
-  private async resume():Promise<void> {if(this.settings.enabled) {if(this.engine)await this.engine.tick();else await this.configure({});}}
+  private async resume():Promise<void> {if(this.settings.enabled)await this.engine?.tick();}
+  private clearStartupRetry():void {
+    if(this.startupTimer!==undefined){window.clearTimeout(this.startupTimer);this.startupTimer=undefined;}
+  }
   onunload():void {
-    this.unloaded=true;this.activityModal?.close();if(this.timer!==undefined) window.clearInterval(this.timer);void this.engine?.stop();
+    this.unloaded=true;this.clearStartupRetry();this.activityModal?.close();if(this.timer!==undefined) window.clearInterval(this.timer);void this.engine?.stop();
   }
 }

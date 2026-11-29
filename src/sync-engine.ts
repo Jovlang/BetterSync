@@ -4,7 +4,8 @@ import {validateDocument} from './couch-client';
 import {StateStore, PersistenceFailure} from './local-state';
 import {TransferSafety} from './transfer-safety';
 import {activityFailure, type ActivityDirection} from './sync-activity';
-import {SyncFailure, type FileDocument, type Remote, type VaultClient, type EngineUI, type Content} from './types';
+import {nextRetry} from './retry-delay';
+import {PendingTransferFailure, SyncFailure, type FileDocument, type Remote, type VaultClient, type EngineUI, type Content} from './types';
 
 export class SyncEngine {
   private dirty = new Set<string>();
@@ -12,6 +13,7 @@ export class SyncEngine {
   private running?: Promise<void>;
   private stopped = false;
   private blocked = false;
+  private cycleRetry?:ReturnType<typeof nextRetry>;
   private hadConflict = false;
   private cooperating=false;
   private mayPoll=false;
@@ -86,11 +88,11 @@ export class SyncEngine {
   async retry():Promise<void> {
     await this.running;
     for(const path of await this.transfers.retry())if(this.ownsPath(path))this.dirty.add(path);
-    this.blocked=false;await this.tick();
+    this.blocked=false;this.cycleRetry=undefined;await this.tick();
   }
   tick():Promise<void> {
     if(this.running) return this.running;
-    if(this.stopped || this.blocked) return Promise.resolve();
+    if(this.stopped || this.blocked || (this.cycleRetry?.at??0)>Date.now()) return Promise.resolve();
     this.running=this.cycle().finally(()=>{this.running=undefined;});
     return this.running;
   }
@@ -157,10 +159,12 @@ export class SyncEngine {
           this.ui.log('could not upload local note');
         }
       }
+      this.cycleRetry=undefined;
       this.ui.activity?.({type:'issue',scope:'cycle'});
       this.ui.status(failed || Object.keys(this.store.state.rejected??{}).length || Object.keys(this.store.state.transfers??{}).length || Object.keys(this.store.state.incoming).length ? 'Sync error' : this.hadConflict ? 'Conflict' : this.dirty.size ? 'Syncing…' : 'Synced');
     } catch(error) {
       const failure=error instanceof SyncFailure ? error : new SyncFailure('data','Could not sync changes. Retry to continue.');
+      this.cycleRetry=error instanceof PendingTransferFailure?nextRetry(this.cycleRetry?.failures):undefined;
       if(failure.kind==='configuration') {this.blocked=true;this.ui.notice(failure.message);}
       this.ui.status(failure.kind==='temporary'?'Offline':'Sync error');
       this.ui.activity?.({type:'issue',scope:'cycle',failure:activityFailure(error)});

@@ -85,6 +85,70 @@ test('a timed-out native chunk prevents new large reads while unrelated Markdown
   }finally{release?.({status:500});await a.close();}
 });
 
+test('three clients recover from repeated native download and sync-check timeouts without manual Retry',async t=>{
+  const f=await fixture(),path='recover.pdf',note='unrelated.md';
+  const content=new Uint8Array(CHUNK_BYTES+17).fill(83);
+  const clock=Date.now;let advance=0;t.mock.method(Date,'now',()=>clock()+advance);
+  let holdChunks=false,holdFeed=false,downloads=0,feeds=0;
+  const held:Array<()=>void>=[];
+  const native:Http=async(...args)=>{
+    const chunks=args[0].includes('/_all_docs')&&typeof args[3]==='string'&&args[3].includes('"c5:');
+    const feed=args[0].includes('/_changes');
+    if(chunks)downloads++;
+    if(feed)feeds++;
+    if(chunks&&holdChunks||feed&&holdFeed)
+      return new Promise(resolve=>held.push(()=>resolve({status:503})));
+    return f.wire.http(...args);
+  };
+  const a=await device(await f.remote()),b=await device(await EncryptedRemote.connect(connection,withTimeout(native,25),f.key,syncPath)),c=await device(await f.remote());
+  try {
+    for(const d of [a,b,c])await d.engine.start();
+    await a.host.seed(path,content);await a.engine.changed(path);await settle(a,c);
+    holdChunks=true;await b.engine.tick();
+    const inFlight=downloads;assert.ok(inFlight>0&&inFlight<=2);
+    for(let i=0;i<3;i++){
+      advance+=11000;await b.engine.tick();
+      assert.equal(b.disk.transfers?.[path]?.paused,false);
+      assert.equal(b.disk.transfers?.[path]?.failures,0);
+    }
+    assert.equal(downloads,inFlight,'unsettled native requests must not be duplicated');
+    assert.equal(b.notices.length,0);
+    await c.host.seed(note,new TextEncoder().encode('still syncing'));await c.engine.changed(note);await settle(c,b,a);
+    assert.equal(await b.host.vault.read(note),'still syncing');
+    holdFeed=true;advance+=11000;await b.engine.tick();
+    assert.equal(b.status,'Offline');
+    const attempts=feeds;await b.engine.tick();assert.equal(feeds,attempts,'sync check backs off');
+    advance+=11000;await b.engine.tick();assert.equal(b.status,'Offline');
+    assert.equal(feeds,attempts,'a pending feed request must not be duplicated');
+    holdChunks=holdFeed=false;
+    held.splice(0).forEach(release=>release());
+    await new Promise(resolve=>setTimeout(resolve,0));
+    advance+=60001;await settle(b,a,c);
+    assert.deepEqual(new Uint8Array((await b.host.vault.read(path)) as ArrayBuffer),content);
+    assert.equal(b.disk.transfers?.[path],undefined);
+    assert.equal(b.status,'Synced');
+  }finally{held.forEach(release=>release());await a.close();await b.close();await c.close();}
+});
+
+test('startup clears legacy network pauses but leaves local interruption pauses in place',async()=>{
+  const f=await fixture(),a=await device(await f.remote()),b=await device(await f.remote());
+  try{
+    await a.engine.start();await b.engine.start();
+    await a.host.seed('old.pdf',new Uint8Array(CHUNK_BYTES+1).fill(7));
+    await a.engine.changed('old.pdf');await settle(a);
+    b.disk.transfers={
+      'old.pdf':{direction:'download',stage:'chunk-network',active:false,failures:2,paused:true,reason:'native-request-pending'},
+      'local.pdf':{direction:'upload',stage:'local-read',active:false,failures:2,paused:true,reason:'interrupted'}
+    };
+    await b.host.seed('local.pdf',new Uint8Array([9]));
+    await b.restart();
+    assert.equal(b.disk.transfers?.['old.pdf'],undefined);
+    assert.equal((await b.host.vault.read('old.pdf') as ArrayBuffer).byteLength,CHUNK_BYTES+1);
+    assert.equal(b.disk.transfers?.['local.pdf']?.paused,true);
+    assert.equal(b.notices.length,0);
+  }finally{await a.close();await b.close();}
+});
+
 test('malformed outgoing checkpoints fail closed without discarding the local source',async()=>{
   const f=await fixture(),a=await device(await f.remote());
   try {
