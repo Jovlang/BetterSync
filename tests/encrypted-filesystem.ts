@@ -12,7 +12,7 @@ import {freshState, StateStore} from '../src/local-state';
 import {SyncEngine} from '../src/sync-engine';
 import type {LocalSyncState, SyncStatus} from '../src/types';
 
-export async function diskHost(configDir='.obsidian') {
+export async function diskHost(configDir='.obsidian',caseInsensitive=false) {
   const bundle=await build({entryPoints:['src/vault-client.ts'],bundle:true,write:false,format:'esm',platform:'browser',external:['node:fs/promises'],plugins:[{
     name:'synthetic-host',setup(b){
       b.onResolve({filter:/^obsidian$/},()=>({path:'obsidian',namespace:'mock'}));
@@ -23,29 +23,42 @@ export async function diskHost(configDir='.obsidian') {
   const root=await mkdtemp(join(tmpdir(),'bettersync-synthetic-'));
   const operations:{kind:string;path:string}[]=[];
   let failBinaryCreate=false;
+  // Model case-insensitive lookup even on CI hosts with case-sensitive disks.
+  const resolve=async(p:string)=>{
+    if(!caseInsensitive||!p)return join(root,p);
+    let current=root;
+    for(const part of p.split('/')) {
+      let entries:string[]=[];
+      try {entries=await readdir(current);}catch(e) {
+        if(!['ENOENT','ENOTDIR'].includes((e as NodeJS.ErrnoException).code??''))throw e;
+      }
+      current=join(current,entries.includes(part)?part:entries.find(x=>x.toLowerCase()===part.toLowerCase())??part);
+    }
+    return current;
+  };
   const adapter={
-    stat:async(p:string)=>{try{const s=await stat(join(root,p));return {type:s.isDirectory()?'folder':'file',size:s.size,mtime:s.mtimeMs};}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;}},
+    stat:async(p:string)=>{try{const s=await stat(await resolve(p));return {type:s.isDirectory()?'folder':'file',size:s.size,mtime:s.mtimeMs};}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;}},
     exists:async(p:string)=>!!await adapter.stat(p),
-    list:async(p:string)=>{const entries=await readdir(join(root,p),{withFileTypes:true});return {
+    list:async(p:string)=>{const entries=await readdir(await resolve(p),{withFileTypes:true});return {
       files:entries.filter(e=>e.isFile()).map(e=>p?p+'/'+e.name:e.name),
       folders:entries.filter(e=>e.isDirectory()).map(e=>p?p+'/'+e.name:e.name)};},
     mkdir:async(p:string)=>{operations.push({kind:'mkdir',path:p});await mkdir(join(root,p));},
-    read:async(p:string)=>readFile(join(root,p),'utf8'),
-    readBinary:async(p:string)=>new Uint8Array(await readFile(join(root,p))).buffer,
+    read:async(p:string)=>readFile(await resolve(p),'utf8'),
+    readBinary:async(p:string)=>new Uint8Array(await readFile(await resolve(p))).buffer,
     write:async(p:string,data:string)=>{operations.push({kind:'write',path:p});await writeFile(join(root,p),data);},
     writeBinary:async(p:string,data:ArrayBuffer)=>{operations.push({kind:'writeBinary',path:p});await writeFile(join(root,p),new Uint8Array(data));},
     appendBinary:async(p:string,data:ArrayBuffer,options?:{mtime?:number})=>{operations.push({kind:'appendBinary',path:p});await appendFile(join(root,p),new Uint8Array(data));if(options?.mtime!==undefined)await utimes(join(root,p),new Date(),new Date(options.mtime));},
-    copy:async(from:string,to:string)=>{operations.push({kind:'copy',path:to});if(failBinaryCreate)throw Object.assign(new Error('private synthetic payload must not be logged'),{code:'EBUSY'});await copyFile(join(root,from),join(root,to),constants.COPYFILE_EXCL);},
+    copy:async(from:string,to:string)=>{operations.push({kind:'copy',path:to});if(failBinaryCreate)throw Object.assign(new Error('private synthetic payload must not be logged'),{code:'EBUSY'});await copyFile(await resolve(from),await resolve(to),constants.COPYFILE_EXCL);},
     remove:async(p:string)=>rm(join(root,p)),
-    trashLocal:async(p:string)=>{const dir=join(root,'.trash','synthetic-trash');await mkdir(dir,{recursive:true});await rename(join(root,p),join(dir,Date.now()+'-'+Math.random().toString(16).slice(2)));},
+    trashLocal:async(p:string)=>{const dir=join(root,'.trash','synthetic-trash');await mkdir(dir,{recursive:true});await rename(await resolve(p),join(dir,Date.now()+'-'+Math.random().toString(16).slice(2)));},
     rmdir:async(p:string)=>rm(join(root,p),{recursive:true}),
-    rename:async(from:string,to:string)=>rename(join(root,from),join(root,to)),
+    rename:async(from:string,to:string)=>rename(await resolve(from),await resolve(to)),
     process:async(p:string,update:(current:string)=>string)=>{const next=update(await adapter.read(p));await adapter.write(p,next);return next;}
   };
   const createFile=async(p:string,data:string|Uint8Array,options?:{mtime?:number})=>{
     operations.push({kind:'create',path:p});
     if(failBinaryCreate && typeof data!=='string')throw Object.assign(new Error('private synthetic payload must not be logged'),{code:'EBUSY'});
-    const target=join(root,p);
+    const target=await resolve(p);
     await writeFile(target,data,{flag:'wx'});
     if(options?.mtime!==undefined)await utimes(target,new Date(),new Date(options.mtime));
   };

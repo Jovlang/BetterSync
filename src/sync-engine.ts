@@ -265,6 +265,9 @@ export class SyncEngine {
     const incoming=this.store.state.incoming[path]?.doc;
     const size=incoming?.manifest?incoming.size:incoming?.encrypted?._attachments?.content.length;
     if(!incoming)return;
+    // Creation may arrive before the old spelling's tombstone. Keep it
+    // journaled without tripping attachment write protection.
+    if(!incoming.deleted&&await this.vault.aliasesLocalPath?.(path))return;
     return this.track(path,incoming.deleted||path.endsWith('/')?'apply':'download',async()=>{
       await this.transfers.run(path,'download',()=>this.applyIncoming(path),size===undefined?undefined:incoming.manifest?size:size-16);
       return true;

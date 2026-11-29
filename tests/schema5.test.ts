@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import type {EngineUI} from '../src/types';
 import assert from 'node:assert/strict';
 import {hkdfSync,createDecipheriv,createHash} from 'node:crypto';
-import {readFile,rm,utimes,mkdir} from 'node:fs/promises';
+import {readFile,rm,utimes,mkdir,rename} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fixture,device,settle,connection} from './schema5-helpers';
 import {EncryptedCouch} from '../src/encrypted-couch';
@@ -35,6 +35,92 @@ test('schema 5 independent AES-GCM decoding, bounded view, context substitution 
   await assert.rejects(()=>authenticateConfiguration(key,awaitOld()));
   function awaitOld(){return {schema:4};}
   const legacy=await oldConfiguration(await oldKey(oldCode()));await assert.rejects(()=>authenticateConfiguration(key,legacy));
+});
+
+// Large source uploads can publish the old tombstone cooperatively between
+// chunks. Exercise both orders for notes and the staged deletion for binaries.
+for(const [createFirst,binary] of [[false,false],[true,false],[false,true]] as const) {
+  test(`case-only rename converges on three clients (${createFirst?'create first':'delete first'}, ${binary?'chunked attachment':'note'})`,async()=>{
+    const f=await fixture();
+    const [a,b,c]=await Promise.all(Array.from({length:3},async()=>device(await f.remote(),undefined,undefined,true))) as
+      [Awaited<ReturnType<typeof device>>,Awaited<ReturnType<typeof device>>,Awaited<ReturnType<typeof device>>];
+    const ext=binary?'bin':'md';
+    const old=(createFirst?'refile':'Refile')+'.'+ext,newName=(createFirst?'Refile':'refile')+'.'+ext;
+    const contents=binary?new Uint8Array(INLINE_FILE_BYTES+1).fill(123):new TextEncoder().encode('original note');
+    try {
+      await a.host.seed(old,contents);
+      for(const d of [a,b,c])await d.engine.start();
+      await settle(a,b,c);
+      const before=f.wire.manifestPuts;
+      // Rename on disk without an intermediate sync scan (portable on Windows too).
+      const tmp=join(a.host.root,'temporary-name');
+      await rename(join(a.host.root,old),tmp);
+      await rename(tmp,join(a.host.root,newName));
+      assert.equal(await a.host.adapter.exists(old),true,'native lookup still finds the renamed entry');
+      assert.equal(await a.host.vault.read(old),null,'sync must see the old exact path as absent');
+      assert.equal(await a.host.vault.compareAndSet(old,null,null),true,'a stale deletion must leave the new spelling alone');
+
+      const order=createFirst?[newName,old]:[old,newName];
+      for(const name of order)await a.engine.changed(name);
+      const firstId=await a.remote.identity(order[0]!);
+      let sawFirst=false;
+      f.wire.afterPut=async doc=>{
+        if(doc._id!==firstId||sawFirst)return;
+        sawFirst=true;
+        await b.engine.tick();
+        if(createFirst) {
+          assert.deepEqual(await b.host.vault.listFiles(),[old]);
+          assert.ok(b.disk.incoming[newName]);
+          assert.equal(b.disk.transfers?.[newName],undefined);
+          await b.restart();
+          assert.ok(b.disk.incoming[newName],'the deferred create survives restart');
+        }
+      };
+      await a.engine.tick();
+      f.wire.afterPut=undefined;
+      assert.ok(sawFirst);
+      // C stayed offline for the rename. Restart from its pre-rename checkpoint.
+      await c.restart();
+      await settle(a,b,c);
+      for(const d of [a,b,c]) {
+        assert.deepEqual(await d.host.vault.listFiles(),[newName]);
+        assert.deepEqual(await readFile(join(d.host.root,newName)),Buffer.from(contents));
+        assert.equal(d.disk.files[old]?.hash,null);
+        assert.deepEqual(Object.keys(d.disk.incoming),[]);
+        assert.equal(d.status,'Synced',JSON.stringify({device:[a,b,c].indexOf(d),logs:d.logs,transfers:d.disk.transfers,rejected:d.disk.rejected}));
+      }
+      assert.equal(f.wire.manifestPuts,before+2,'one creation and one tombstone, with no sync loop');
+      assert.equal((await a.remote.getDocument(old))?.deleted,true);
+    } finally {await Promise.all([a.close(),b.close(),c.close()]);}
+  });
+}
+
+test('case-only rename preserves an offline edit to the old spelling',async()=>{
+  const f=await fixture(),a=await device(await f.remote(),undefined,undefined,true),
+    b=await device(await f.remote(),undefined,undefined,true),c=await device(await f.remote(),undefined,undefined,true);
+  const old='refile.md',newName='Refile.md',original=new TextEncoder().encode('original'),edited=new TextEncoder().encode('offline edit');
+  try {
+    await a.host.seed(old,original);
+    for(const d of [a,b,c])await d.engine.start();
+    await settle(a,b,c);
+    await c.engine.stop();
+    await c.host.seed(old,edited);
+    const tmp=join(a.host.root,'temporary-name');
+    await rename(join(a.host.root,old),tmp);
+    await rename(tmp,join(a.host.root,newName));
+    await settle(a,b);
+    await c.restart();
+    await settle(a,b,c);
+    const files=await c.host.vault.listFiles();
+    const copies=files.filter(path=>path.startsWith('refile.sync-conflict-'));
+    assert.equal(copies.length,1);
+    for(const d of [a,b,c]) {
+      assert.deepEqual((await d.host.vault.listFiles()).sort(),[newName,copies[0]!].sort());
+      assert.equal(await d.host.vault.read(newName),'original');
+      assert.equal(await d.host.vault.read(copies[0]!),'offline edit');
+      assert.equal(d.disk.files[old]?.hash,null);
+    }
+  } finally {await Promise.all([a.close(),b.close(),c.close()]);}
 });
 
 for(const size of [0,1,INLINE_FILE_BYTES-1,INLINE_FILE_BYTES,INLINE_FILE_BYTES+1,CHUNK_BYTES-1,CHUNK_BYTES,CHUNK_BYTES+1]) {

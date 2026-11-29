@@ -11,6 +11,25 @@ export class ObsidianVault implements VaultClient {
     if(!/^[A-Za-z0-9_-]{43}$/.test(id))throw new Error('Invalid staging identity.');
     return '.trash/bettersync/stage5-'+id;
   }
+  /** Native lookups may resolve another spelling. Check directory entries,
+   * including ancestors, but only where the requested component resolves.
+   * Distinct names on a case-sensitive volume remain independent paths.
+   */
+  async aliasesLocalPath(path:string):Promise<boolean> {
+    const adapter=this.app.vault.adapter;
+    let parent='';
+    for(const name of path.replace(/\/$/,'').split('/')) {
+      const target=parent?parent+'/'+name:name;
+      const stat=await adapter.stat(target);
+      if(!stat)return false;
+      const listing=await adapter.list(parent);
+      const entries=stat.type==='folder'?listing.folders:listing.files;
+      if(!entries.includes(target)&&entries.some(entry=>entry.toLowerCase()===target.toLowerCase()))return true;
+      if(stat.type!=='folder')return false;
+      parent=target;
+    }
+    return false;
+  }
   private async inspectDisk(path:string):Promise<FileInspection> {
     const stat=await this.app.vault.adapter.stat(path);
     if(!stat||stat.type!=='file'||stat.size>MAX_FILE_BYTES)throw new Error('Missing or oversized staged file.');
@@ -45,6 +64,7 @@ export class ObsidianVault implements VaultClient {
   private async installStaged(path:string,id:string,expected:string|null,digest:string,mtime:number,client:string) {
     if(!this.isAllowed(path)||markdown(path)||path.endsWith('/'))throw new Error('Unsupported staged destination.');
     const a=this.app.vault.adapter,backup=this.recoveryPath(path),conflicts:string[]=[];
+    if(await this.aliasesLocalPath(path))throw new Error('Another spelling occupies this path.');
     await this.parents(path);await this.parents(backup);
     // Recover the captured original before inspecting/accepting the destination.
     if(await a.exists(backup)) {
@@ -78,6 +98,7 @@ export class ObsidianVault implements VaultClient {
       if(captured.digest!==expected)conflicts.push(await this.preserveDisk(path,backup,captured.digest,client));
       await a.trashLocal(backup);
     }
+    if(await this.aliasesLocalPath(path))return conflicts;
     const stat=await a.stat(path);
     // A file tombstone must not remove a replacement directory.
     if(!stat||stat.type!=='file')return conflicts;
@@ -91,7 +112,7 @@ export class ObsidianVault implements VaultClient {
   async fileSize(path:string):Promise<number|null> {
     if(!this.isAllowed(path))throw new Error('Unsupported path.');
     const stat=await this.app.vault.adapter.stat(path);
-    return stat?.type==='file'?stat.size:null;
+    return stat?.type==='file'&&!await this.aliasesLocalPath(path)?stat.size:null;
   }
   isAllowed(path:string):boolean {
     const config=(this.app.vault.configDir??'.obsidian').normalize('NFC').toLowerCase().replace(/\/$/,'');
@@ -129,13 +150,13 @@ export class ObsidianVault implements VaultClient {
   async modificationTime(path:string):Promise<number|undefined> {
     if(!this.isAllowed(path)) throw new Error('Unsupported path.');
     const stat=await this.app.vault.adapter.stat(path);
-    return stat?.type==='file' ? Math.trunc(stat.mtime) : undefined;
+    return stat?.type==='file'&&!await this.aliasesLocalPath(path) ? Math.trunc(stat.mtime) : undefined;
   }
   async read(path:string):Promise<Content|null> {
     if(!this.isAllowed(path)) throw new Error('Unsupported path.');
     const diskPath=path.endsWith('/')?path.slice(0,-1):path;
     const stat=await this.app.vault.adapter.stat(diskPath);
-    if(!stat)return null;
+    if(!stat||await this.aliasesLocalPath(path))return null;
     // Records distinguish file and directory identities at the same OS path.
     // Replacing one type deletes the old identity; it does not delete the new one.
     if(path.endsWith('/')) return stat.type==='folder'?'directory':null;
@@ -143,7 +164,7 @@ export class ObsidianVault implements VaultClient {
     if(stat.size>MAX_FILE_BYTES)throw new Error('File exceeds 200 MiB.');
     if(!markdown(path))return this.app.vault.adapter.readBinary(path);
     const file=this.app.vault.getAbstractFileByPath(path);
-    if(!file)return this.app.vault.adapter.read(path);
+    if(!file||file.path!==path)return this.app.vault.adapter.read(path);
     if(file instanceof TFile) return this.app.vault.read(file);
     if(file) throw new Error('A folder occupies this note path.');
     return null;
@@ -181,8 +202,9 @@ export class ObsidianVault implements VaultClient {
     const content=await adapter.readBinary(backup);
     // A write just before the rename is now in the recovery file. Preserve it
     // before clearing that file, even if the remote version is already installed.
-    if(await hashAsync(content)!==expected)await preserve(content);
-    if(!await adapter.exists(path)) {
+    const aliased=await this.aliasesLocalPath(path);
+    if(aliased||await hashAsync(content)!==expected)await preserve(content);
+    if(!aliased&&!await adapter.exists(path)) {
       try {await adapter.copy(backup,path);}
       catch(error) {if(!await adapter.exists(path))throw error;}
     }
@@ -192,6 +214,7 @@ export class ObsidianVault implements VaultClient {
     if(!this.isAllowed(path)) throw new Error('Unsupported path.');
     validateContent(path,content);
     const target=path.endsWith('/')?path.slice(0,-1):path;
+    if(await this.aliasesLocalPath(path))throw new Error('Another spelling occupies this path.');
     if(await this.app.vault.adapter.exists(target))throw new Error('Path exists.');
     await this.parents(target);
     if(path.endsWith('/')) {await this.app.vault.adapter.mkdir(target);return;}
@@ -222,7 +245,9 @@ export class ObsidianVault implements VaultClient {
   async compareAndSet(path:string,expected:string|null,content:Content|null,mtime?:number):Promise<boolean> {
     if(!this.isAllowed(path)) throw new Error('Unsupported path.');
     if(content!==null)validateContent(path,content);
-    if(path.endsWith('/') || !markdown(path) || !this.app.vault.getAbstractFileByPath(path)) {
+    if(await this.aliasesLocalPath(path))return content===null&&expected===null;
+    const indexed=this.app.vault.getAbstractFileByPath(path);
+    if(path.endsWith('/') || !markdown(path) || indexed?.path!==path) {
       if(await hashAsync(await this.read(path))!==expected)return false;
       const target=path.endsWith('/')?path.slice(0,-1):path;
       const stat=await this.app.vault.adapter.stat(target);
@@ -230,6 +255,7 @@ export class ObsidianVault implements VaultClient {
         // A tombstone for the previous type must leave its replacement alone.
         return content===null;
       }
+      if(await this.aliasesLocalPath(path))return content===null&&expected===null;
       if(content===null) {
         if(!await this.app.vault.adapter.exists(target))return true;
         if(path.endsWith('/')) {const children=await this.app.vault.adapter.list(target);if(children.files.length||children.folders.length)throw new Error('Directory is not empty.');await this.removeEmptyDirectory(target);}
@@ -268,17 +294,18 @@ export class ObsidianVault implements VaultClient {
       try {await this.create(path,content,mtime);return true;}
       catch(error) {if(this.app.vault.getAbstractFileByPath(path)) return false;throw error;}
     }
+    if(file.path!==path)return false;
     if(!(file instanceof TFile)) throw new Error('A folder occupies this note path.');
     if(content===null) {
       const disk=await this.app.vault.read(file);
-      if(hash(disk)!==expected || this.hasPendingEditorChanges(path,disk)) return false;
+      if(hash(disk)!==expected || this.hasPendingEditorChanges(path,disk) || file.path!==path || await this.aliasesLocalPath(path)) return false;
       // Obsidian has no atomic compare-and-trash API. Retain deleted notes in
       // the vault trash as a final recovery layer; never permanently delete.
       await this.app.vault.trash(file,false);return true;
     }
     let matched=false;
     await this.app.vault.process(file,current=>{
-      if(hash(current)!==expected || this.hasPendingEditorChanges(path,current)) return current;
+      if(file.path!==path || hash(current)!==expected || this.hasPendingEditorChanges(path,current)) return current;
       matched=true;return content as string;
     },mtime===undefined?undefined:{mtime});
     return matched;

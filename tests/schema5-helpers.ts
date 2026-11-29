@@ -46,8 +46,8 @@ export async function fixture() {
   await new CouchConfiguration(connection,wire.http).createConfiguration(await createConfiguration(key));
   return {code,key,wire,remote:()=>EncryptedRemote.connect(connection,wire.http,key,syncPath)};
 }
-export async function device(remote:EncryptedRemote,configDir='.obsidian',activity?:EngineUI['activity']) {
-  const host=await diskHost(configDir);let disk=freshState(remote.stateBinding),engine:SyncEngine,status:SyncStatus='Synced';
+export async function device(remote:EncryptedRemote,configDir='.obsidian',activity?:EngineUI['activity'],caseInsensitive=false) {
+  const host=await diskHost(configDir,caseInsensitive);let disk=freshState(remote.stateBinding),engine:SyncEngine,status:SyncStatus='Synced';
   let failSave:((state:LocalSyncState)=>boolean)|undefined;const logs:string[]=[],notices:string[]=[];
   const boot=()=>{engine=new SyncEngine(host.vault,remote,new StateStore(structuredClone(disk),async s=>{
     if(failSave?.(s))throw new Error('simulated durable write failure');disk=structuredClone(s);

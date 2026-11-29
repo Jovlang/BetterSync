@@ -82,6 +82,10 @@ for(const deletion of [false,true])for(const pendingFirst of [false,true])test(
     const app={
       workspace:{getLeavesOfType:()=>views.map(view=>({view}))},
       vault:{
+        adapter:{
+          stat:async()=>disk===null?null:{type:'file'},
+          list:async()=>({files:disk===null?[]:['test.md'],folders:[]})
+        },
         getAbstractFileByPath:()=>file,
         read:async()=>disk,
         process:async(_file:File,update:(current:string)=>string)=>{disk=update(disk!);},

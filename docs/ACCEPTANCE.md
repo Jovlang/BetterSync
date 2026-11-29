@@ -43,7 +43,8 @@ Repeat the conflict scenario with A, B and C each taking the offline role. Confi
 - [ ] Edit a note during a remote deletion; check contents, conflict copies and local trash. The Obsidian API lacks atomic compare-and-trash, so this is a known acceptance concern.
 - [ ] Kill the app during incoming note writes, local upload and conflict-copy creation. Reopen and verify recovery.
 - [ ] Unicode / spaces / nested folders / empty Markdown files work on all three filesystems.
-- [ ] Check case-only and Unicode-normalization filename collisions do not overwrite contents silently.
+- [ ] Rename `refile.md` to `Refile.md` and back on a case-insensitive device. Repeat with one device offline, then restart and rejoin. Verify exactly one note with the intended spelling and original contents on each device, no conflict copy for unchanged content, and no repeating uploads or downloads.
+- [ ] Check that independently created case-only and Unicode-normalization filename collisions do not overwrite contents silently.
 - [ ] Rename and delete whole folders; descendant notes converge.
 - [ ] Attachments and Canvas synchronize; plugin settings and the active configuration folder remain local.
 - [ ] Thousands of notes remain usable and startup/polling have acceptable cost on iPhone.
