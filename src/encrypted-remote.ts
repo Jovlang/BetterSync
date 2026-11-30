@@ -7,7 +7,7 @@ import {decodeBinary,hashAsync,rawHashAsync,validateContent} from './paths';
 import {sha256} from '@noble/hashes/sha2.js';
 import {bytesToHex} from '@noble/hashes/utils.js';
 import {preserveConflict} from './conflict-handler';
-import {SyncFailure,type Remote,type FileDocument,type Content,type Sequence,type TransferContext,type Baseline,type UploadResult,type Incoming} from './types';
+import {SyncFailure,type Remote,type FileDocument,type Content,type Sequence,type TransferContext,type Baseline,type UploadResult,type LocalApplyResult,type Incoming} from './types';
 type TimedStage='read'|'baselineHash'|'metadata'|'encrypt'|'uploadRequest'|'downloadRequest'|'append'|'verify'|'install';
 
 export class EncryptedRemote implements Remote {
@@ -198,10 +198,10 @@ export class EncryptedRemote implements Remote {
     for(let i=0;i<bytes.length;i+=CHUNK_BYTES) {h.update(bytes.subarray(i,i+CHUNK_BYTES));await new Promise(resolve=>setTimeout(resolve,0));}
     if(bytesToHex(h.clone().digest())!==s.prefixHash)return null;return h;
   }
-  async applyLocal(value:FileDocument,operation:Incoming):Promise<{digest:string|null;conflicts:string[]}|undefined> {
+  async applyLocal(value:FileDocument,operation:Incoming):Promise<LocalApplyResult> {
     try {return await this.applyLocalMeasured(value,operation);}finally{this.report('download',value.size??0);}
   }
-  private async applyLocalMeasured(value:FileDocument,operation:Incoming):Promise<{digest:string|null;conflicts:string[]}|undefined> {
+  private async applyLocalMeasured(value:FileDocument,operation:Incoming):Promise<LocalApplyResult> {
     const doc=await this.validateIncoming(value),r=doc.manifest!,m=await decryptMetadata(this.crypto,r,this.wire.allowed);
     const binary=m.kind==='file'&&!doc.path.endsWith('.md');
     if(!m.chunks.length&&!binary)return undefined;
@@ -246,7 +246,17 @@ export class EncryptedRemote implements Remote {
         this.diagnostics.downloadedChunks++;ctx.log(`transfer download stage=chunk-staged bytes=${m.size} chunk=${s.next}/${m.chunks.length}`);
       }
       ctx.progress?.(doc.path,s.offset,m.size);
-      if(s.next-checkpointNext>=4||performance.now()-checkpoint>=1000||s.next===m.chunks.length) {await ctx.store.save();await ctx.cooperate(doc.path);checkpoint=performance.now();checkpointNext=s.next;}
+      if(s.next-checkpointNext>=4||performance.now()-checkpoint>=1000||s.next===m.chunks.length) {
+        await ctx.store.save();
+        await ctx.cooperate(doc.path);
+        // The poll can durably replace this journal while we yield. Only its
+        // current owner may install bytes or acknowledge the path.
+        if(ctx.store.state.incoming[doc.path]?.doc._rev!==doc._rev) {
+          try {await stage.remove(s.id);}catch{ctx.log('superseded staging cleanup failed');}
+          return 'superseded';
+        }
+        checkpoint=performance.now();checkpointNext=s.next;
+      }
     }
     if(s.offset!==m.size||bytesToHex(h.digest())!==m.hash)invalid();
     await ctx.stage(doc.path,'stage-verification',m.size);

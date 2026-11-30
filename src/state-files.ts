@@ -16,6 +16,7 @@ export function stateReference({binding,clientId}:StateReference):StateReference
 export function validState(v:unknown):v is LocalSyncState {
   return object(v)&&v.version===1&&identity(v.binding)&&identity(v.clientId)&&typeof v.initialized==='boolean'
     &&(v.setup===undefined||v.setup==='upload'||v.setup==='download')
+    &&(v.feedCheckpointVersion===undefined||v.feedCheckpointVersion===2)
     &&(typeof v.lastSequence==='string'||Number.isFinite(v.lastSequence))
     &&object(v.files)&&Object.values(v.files).every(b=>object(b)&&identity(b.rev)&&(b.hash===null||typeof b.hash==='string'))
     &&object(v.incoming)&&Object.values(v.incoming).every(i=>object(i)&&object(i.doc)&&(i.expected===null||typeof i.expected==='string'))

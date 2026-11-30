@@ -1,7 +1,7 @@
 import type {LocalSyncState} from './types';
 export function freshState(binding: string): LocalSyncState {
   const clientId=typeof crypto.randomUUID==='function' ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
-  return {version:1, clientId, binding, initialized:false, lastSequence:0, files:Object.create(null), incoming:Object.create(null)};
+  return {version:1, clientId, binding, initialized:false, lastSequence:0, feedCheckpointVersion:2, files:Object.create(null), incoming:Object.create(null)};
 }
 export class PersistenceFailure extends Error {}
 /** Serial persistence: an older save can never finish after a newer save. */
