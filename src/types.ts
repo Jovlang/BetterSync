@@ -66,6 +66,7 @@ export interface VaultClient {
   isAllowed(path:string):boolean;
   /** True when a native lookup resolves an existing entry at another spelling. */
   aliasesLocalPath?(path:string):Promise<boolean>;
+  sourceStat?(path:string):Promise<{size:number;mtime:number}|null>;
   fileSize?(path: string): Promise<number | null>;
   /** Recover an interrupted binary replacement before inspecting local contents. */
   recoverIncoming?(path:string, expectedHash:string|null, preserve:(content:Content)=>Promise<void>):Promise<void>;

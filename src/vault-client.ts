@@ -130,6 +130,13 @@ export class ObsidianVault implements VaultClient {
     // Any new file created at the original path stays dirty for the next cycle.
     return conflicts;
   }
+  // A cheap change hint for a source already checked by read(). A final exact-path
+  // read and digest still protect against aliases and timestamp-preserving writes.
+  async sourceStat(path:string):Promise<{size:number;mtime:number}|null> {
+    if(!this.isAllowed(path))throw new Error('Unsupported path.');
+    const stat=await this.app.vault.adapter.stat(path);
+    return stat?.type==='file'?{size:stat.size,mtime:stat.mtime}:null;
+  }
   async fileSize(path:string):Promise<number|null> {
     if(!this.isAllowed(path))throw new Error('Unsupported path.');
     if(await this.blockingEntry(path))return null;
