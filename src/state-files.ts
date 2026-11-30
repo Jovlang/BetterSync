@@ -95,9 +95,13 @@ export class StateFiles {
     if(!validState(state)||(previous&&!matches(previous.state,state)))throw new Error('Invalid sync progress.');
     const generation=(previous?.generation??0)+1;
     if(!Number.isSafeInteger(generation))throw new Error('Sync progress generation exhausted.');
-    const raw=JSON.stringify({format:1,generation,state,digest:hash(JSON.stringify([generation,state]))});
-    const snapshot=decode(raw);
-    if(!snapshot)throw new Error('Could not encode sync progress.');
+    // Reuse the exact serialized state for the format-1 digest and envelope.
+    // Validate what JSON actually preserved before replacing either file.
+    const stateJson=JSON.stringify(state);
+    const savedState:unknown=JSON.parse(stateJson);
+    if(!validState(savedState))throw new Error('Could not encode sync progress.');
+    const digest=hash(`[${generation},${stateJson}]`);
+    const raw=`{"format":1,"generation":${generation},"state":${stateJson},"digest":${JSON.stringify(digest)}}`;
     if(previous&&this.backedUp!==previous.raw) {
       await this.verifiedWrite(this.backup,previous.raw);
       // If the primary write tears, retry must not rewrite the only good copy.
@@ -105,6 +109,6 @@ export class StateFiles {
     }
     await this.verifiedWrite(this.primary,raw);
     // Do not alias the engine's mutable in-memory state.
-    this.current=snapshot;
+    this.current={generation,state:savedState,raw};
   }
 }

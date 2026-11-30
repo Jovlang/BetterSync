@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {StateFiles, stateReference} from '../src/state-files';
 import {freshState, StateStore} from '../src/local-state';
+import {hash} from '../src/paths';
 
 const dir='obsidian-profile/plugins/bettersync';
 const primary=dir+'/sync-state.json',backup=dir+'/sync-state.backup.json';
@@ -20,6 +21,16 @@ function fixture() {
   return {files,writes,open:()=>new StateFiles(adapter,dir),fail:(p?:string)=>{fail=p;},
     unreadable:(p?:string)=>{unreadable=p;}};
 }
+test('checkpoint encoding preserves the exact format-1 bytes for escaped and Unicode data',async()=>{
+  const f=fixture(),writer=f.open(),state=freshState('fixture');
+  state.files['Kor/"Øvelse" 🎵.md']={rev:'1-a',hash:null};
+  for(let generation=1;generation<=10;generation++){
+    state.lastSequence=`line\n${generation}`;
+    await writer.save(state);
+    const digest=hash(JSON.stringify([generation,state]));
+    assert.equal(f.files.get(primary),JSON.stringify({format:1,generation,state,digest}));
+  }
+});
 test('serial state saves retain the previous verified snapshot and round-trip journals',async()=>{
   const f=fixture(), storage=f.open(), state=freshState('target');
   await storage.save(state);
