@@ -18,7 +18,9 @@ export function validState(v:unknown):v is LocalSyncState {
     &&(v.setup===undefined||v.setup==='upload'||v.setup==='download')
     &&(v.feedCheckpointVersion===undefined||v.feedCheckpointVersion===2)
     &&(typeof v.lastSequence==='string'||Number.isFinite(v.lastSequence))
-    &&object(v.files)&&Object.values(v.files).every(b=>object(b)&&identity(b.rev)&&(b.hash===null||typeof b.hash==='string'))
+    &&object(v.files)&&Object.entries(v.files).every(([path,b])=>object(b)&&identity(b.rev)
+      &&(b.hash===null||typeof b.hash==='string')
+      &&(b.retainedDirectory===undefined||b.retainedDirectory===true&&b.hash===null&&path.endsWith('/')))
     &&object(v.incoming)&&Object.values(v.incoming).every(i=>object(i)&&object(i.doc)&&(i.expected===null||typeof i.expected==='string'))
     &&['outgoing','transfers','rejected'].every(k=>v[k]===undefined||object(v[k]));
 }

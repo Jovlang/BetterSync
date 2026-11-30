@@ -42,7 +42,7 @@ test('portable adapter excludes dotfiles, preserves bytes, defers nonempty direc
   entries.set('huge.bin',new ArrayBuffer(0));const reads=binaryReads;
   await assert.rejects(()=>vault.read('huge.bin'),/200 MiB/);assert.equal(binaryReads,reads);
   await vault.scanChanges();entries.delete('visible/bytes');
-  assert.deepEqual(await vault.scanChanges(),['visible/bytes']);
+  assert.deepEqual(await vault.scanChanges(),['visible/','visible/bytes']); // parent now contains only excluded children
 });
 
 // Exercise the actual adapter with only the Obsidian host classes replaced.

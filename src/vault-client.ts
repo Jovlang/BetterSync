@@ -3,6 +3,10 @@ import {hash, hashAsync, rawHashAsync, markdown, syncPath, MAX_FILE_BYTES, decod
 import type {VaultClient, Content, BinaryStaging, FileInspection} from './types';
 export class ObsidianVault implements VaultClient {
   private inventory=new Map<string,string>();
+  readonly inventoryErrors=new Set<string>();
+  private nextVerification=Date.now()+60000;
+  private lastVerifiedPath='';
+  private verificationPassStarted=Date.now();
   constructor(private app:App) {}
   assertStagingSupport():void {
     if(typeof this.app.vault.adapter.appendBinary!=='function')throw new Error('BetterSync requires Obsidian 1.12.3 or later for safe attachment transfers.');
@@ -15,20 +19,28 @@ export class ObsidianVault implements VaultClient {
    * including ancestors, but only where the requested component resolves.
    * Distinct names on a case-sensitive volume remain independent paths.
    */
-  async aliasesLocalPath(path:string):Promise<boolean> {
+  async blockingEntry(path:string):Promise<{path:string;caseOnly:boolean}|undefined> {
     const adapter=this.app.vault.adapter;
+    const targetPath=path.replace(/\/$/,'');
     let parent='';
-    for(const name of path.replace(/\/$/,'').split('/')) {
+    for(const name of targetPath.split('/')) {
       const target=parent?parent+'/'+name:name;
       const stat=await adapter.stat(target);
-      if(!stat)return false;
+      if(!stat)return;
       const listing=await adapter.list(parent);
-      const entries=stat.type==='folder'?listing.folders:listing.files;
-      if(!entries.includes(target)&&entries.some(entry=>entry.toLowerCase()===target.toLowerCase()))return true;
-      if(stat.type!=='folder')return false;
+      const folder=stat.type==='folder';
+      const entries=folder?listing.folders:listing.files;
+      if(!entries.includes(target)) {
+        const alias=entries.find(entry=>entry.toLowerCase()===target.toLowerCase());
+        if(alias)return {path:alias+(folder?'/':''),caseOnly:true};
+      }
+      if(folder!==(target!==targetPath||path.endsWith('/')))
+        return {path:target+(folder?'/':''),caseOnly:false};
       parent=target;
     }
-    return false;
+  }
+  async aliasesLocalPath(path:string):Promise<boolean> {
+    return (await this.blockingEntry(path))?.caseOnly===true;
   }
   private async inspectDisk(path:string):Promise<FileInspection> {
     const stat=await this.app.vault.adapter.stat(path);
@@ -38,6 +50,15 @@ export class ObsidianVault implements VaultClient {
     return {size:bytes.byteLength,raw:await rawHashAsync(bytes),digest:(await hashAsync(bytes))!};
   }
   readonly staging:BinaryStaging={
+    sweep:async owned=>{
+      const dir='.trash/bettersync',adapter=this.app.vault.adapter;
+      if(!await adapter.exists(dir))return;
+      for(const path of (await adapter.list(dir)).files) {
+        const id=path.slice((dir+'/stage5-').length);
+        if(/^[A-Za-z0-9_-]{43}$/.test(id)&&path===this.stagePath(id)&&!owned.has(id))
+          await this.staging.remove(id);
+      }
+    },
     reset:async id=>{this.assertStagingSupport();const p=this.stagePath(id);await this.parents(p);await this.app.vault.adapter.writeBinary(p,new ArrayBuffer(0));},
     append:async(id,bytes)=>{this.assertStagingSupport();if(bytes.byteLength>256*1024)throw new Error('Oversized staging append.');await this.app.vault.adapter.appendBinary(this.stagePath(id),bytes);},
     read:async id=>{const p=this.stagePath(id),s=await this.app.vault.adapter.stat(p);if(!s||s.size>MAX_FILE_BYTES)throw new Error('Invalid stage.');return this.app.vault.adapter.readBinary(p);},
@@ -98,7 +119,7 @@ export class ObsidianVault implements VaultClient {
       if(captured.digest!==expected)conflicts.push(await this.preserveDisk(path,backup,captured.digest,client));
       await a.trashLocal(backup);
     }
-    if(await this.aliasesLocalPath(path))return conflicts;
+    if(await this.blockingEntry(path))return conflicts;
     const stat=await a.stat(path);
     // A file tombstone must not remove a replacement directory.
     if(!stat||stat.type!=='file')return conflicts;
@@ -111,25 +132,66 @@ export class ObsidianVault implements VaultClient {
   }
   async fileSize(path:string):Promise<number|null> {
     if(!this.isAllowed(path))throw new Error('Unsupported path.');
+    if(await this.blockingEntry(path))return null;
     const stat=await this.app.vault.adapter.stat(path);
-    return stat?.type==='file'&&!await this.aliasesLocalPath(path)?stat.size:null;
+    return stat?.type==='file'?stat.size:null;
   }
   isAllowed(path:string):boolean {
     const config=(this.app.vault.configDir??'.obsidian').normalize('NFC').toLowerCase().replace(/\/$/,'');
     const target=path.normalize('NFC').toLowerCase().replace(/\/$/,'');
     return syncPath(path) && target!==config && !target.startsWith(config+'/');
   }
-  async scanChanges():Promise<string[]> {
-    const next=new Map<string,string>();const changed:string[]=[];
-    for(const path of await this.listFiles()) {
-      const stat=await this.app.vault.adapter.stat(path.endsWith('/')?path.slice(0,-1):path);
-      if(!stat)continue;
-      const signature=path.endsWith('/')?'directory':stat.mtime+':'+stat.size;
+  inventoryUnavailable(path:string):boolean {
+    const name=path.replace(/\/$/,'');
+    for(const failed of this.inventoryErrors)if(!failed||name===failed||name.startsWith(failed+'/'))return true;
+    return false;
+  }
+  async scanChanges(full=false):Promise<string[]> {
+    const next=new Map<string,string>(), changed=new Set<string>();
+    this.inventoryErrors.clear();
+    const failed=(path:string)=>{this.inventoryErrors.add(path);};
+    const record=(path:string,signature:string)=>{
       next.set(path,signature);
-      if(this.inventory.get(path)!==signature)changed.push(path);
+      if(full||this.inventory.get(path)!==signature)changed.add(path);
+    };
+    await this.walk('',async (path,listing)=>{
+      if(listing) {
+        // A retained directory may become empty or gain a visible child.
+        const visible=listing.files.some(p=>this.isAllowed(p))||listing.folders.some(p=>this.isAllowed(p));
+        record(path,visible?'visible':listing.files.length||listing.folders.length?'excluded':'empty');
+      } else {
+        const stat=await this.app.vault.adapter.stat(path);
+        if(stat)record(path,stat.mtime+':'+stat.size);
+      }
+    },failed);
+    for(const [path,signature] of this.inventory)if(!next.has(path)) {
+      if(this.inventoryUnavailable(path))next.set(path,signature);
+      else changed.add(path);
     }
-    for(const path of this.inventory.keys())if(!next.has(path))changed.push(path);
-    this.inventory=next;return changed;
+    // Recheck one file per minute even if an external writer kept size and mtime.
+    if(Date.now()>=this.nextVerification) {
+      let first:string|undefined,after:string|undefined;
+      for(const path of next.keys()) {
+        if(path.endsWith('/')||this.inventoryUnavailable(path))continue;
+        if(first===undefined||path<first)first=path;
+        if(path>this.lastVerifiedPath&&(after===undefined||path<after))after=path;
+      }
+      if(after===undefined && Date.now()-this.verificationPassStarted>=3600000) {
+        after=first;this.verificationPassStarted=Date.now();
+      }
+      if(after!==undefined){changed.add(after);this.lastVerifiedPath=after;}
+      this.nextVerification=Date.now()+60000;
+    }
+    this.inventory=next;
+    return [...changed];
+  }
+  async directoryContents(path:string,retained:(child:string)=>boolean):Promise<'absent'|'empty'|'excluded'|'visible'> {
+    if(!path.endsWith('/')||!this.isAllowed(path))throw new Error('Unsupported directory.');
+    const dir=path.slice(0,-1);
+    if(await this.blockingEntry(path)||(await this.app.vault.adapter.stat(dir))?.type!=='folder')return 'absent';
+    const {files,folders}=await this.app.vault.adapter.list(dir);
+    if(files.some(p=>this.isAllowed(p))||folders.some(p=>this.isAllowed(p)&&!retained(p+'/')))return 'visible';
+    return files.length||folders.length?'excluded':'empty';
   }
   private hasPendingEditorChanges(path:string,disk:string):boolean {
     for(const leaf of this.app.workspace.getLeavesOfType('markdown')) {
@@ -138,25 +200,35 @@ export class ObsidianVault implements VaultClient {
     }
     return false;
   }
+  private async walk(dir:string,visit:(path:string,listing?:{files:string[];folders:string[]})=>Promise<void>,
+    failed?:(path:string)=>void):Promise<void> {
+    let listing;
+    try {listing=await this.app.vault.adapter.list(dir);}
+    catch(error){if(!failed)throw error;failed(dir);return;}
+    if(dir)await visit(dir+'/',listing);
+    for(const file of listing.files)if(this.isAllowed(file)) {
+      try {await visit(file);}
+      catch(error){if(!failed)throw error;failed(file);}
+    }
+    for(const folder of listing.folders)if(this.isAllowed(folder))await this.walk(folder,visit,failed);
+  }
   async listFiles():Promise<string[]> {
     const result:string[]=[];
-    const walk=async(path:string):Promise<void>=>{
-      const listing=await this.app.vault.adapter.list(path);
-      for(const file of listing.files) if(this.isAllowed(file)) result.push(file);
-      for(const folder of listing.folders) if(this.isAllowed(folder)) {result.push(folder+'/');await walk(folder);}
-    };
-    await walk('');return result;
+    await this.walk('',async path=>{result.push(path);});
+    return result;
   }
   async modificationTime(path:string):Promise<number|undefined> {
     if(!this.isAllowed(path)) throw new Error('Unsupported path.');
+    if(await this.blockingEntry(path))return undefined;
     const stat=await this.app.vault.adapter.stat(path);
-    return stat?.type==='file'&&!await this.aliasesLocalPath(path) ? Math.trunc(stat.mtime) : undefined;
+    return stat?.type==='file' ? Math.trunc(stat.mtime) : undefined;
   }
   async read(path:string):Promise<Content|null> {
     if(!this.isAllowed(path)) throw new Error('Unsupported path.');
     const diskPath=path.endsWith('/')?path.slice(0,-1):path;
+    if(await this.blockingEntry(path))return null;
     const stat=await this.app.vault.adapter.stat(diskPath);
-    if(!stat||await this.aliasesLocalPath(path))return null;
+    if(!stat)return null;
     // Records distinguish file and directory identities at the same OS path.
     // Replacing one type deletes the old identity; it does not delete the new one.
     if(path.endsWith('/')) return stat.type==='folder'?'directory':null;

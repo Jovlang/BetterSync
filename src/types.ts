@@ -2,7 +2,7 @@ export type Sequence = string | number;
 export type Content = string | ArrayBuffer;
 export interface Attachment { stub: true; content_type: string; length: number }
 export interface FileDocument { _id: string; _rev?: string; schema: 1 | 2 | 3; path: string; content?: string; mtime: number; deleted: boolean; size?: number; hash?: string; _attachments?: {content: Attachment}; encrypted?: import('./legacy/encrypted-protocol').EncryptedRecord; manifest?:import('./encrypted-protocol').EncryptedRecord }
-export interface Baseline { rev: string; hash: string | null }
+export interface Baseline { rev: string; hash: string | null; retainedDirectory?: true }
 export interface Incoming { doc: FileDocument; expected: string | null; staged?:import('./encrypted-protocol').StagedDownload }
 export interface TransferAttempt {
   direction: 'upload' | 'download'; stage: string; size?: number;
@@ -53,6 +53,7 @@ export interface TransferContext {
 }
 export interface FileInspection {size:number;raw:string;digest:string}
 export interface BinaryStaging {
+  sweep?(owned:ReadonlySet<string>):Promise<void>;
   reset(id:string):Promise<void>;append(id:string,bytes:ArrayBuffer):Promise<void>;
   read(id:string):Promise<ArrayBuffer>;readText(id:string):Promise<string>;
   size(id:string):Promise<number|null>;inspect(id:string):Promise<FileInspection>;remove(id:string):Promise<void>;
@@ -69,7 +70,11 @@ export interface VaultClient {
   /** Recover an interrupted binary replacement before inspecting local contents. */
   recoverIncoming?(path:string, expectedHash:string|null, preserve:(content:Content)=>Promise<void>):Promise<void>;
   listFiles(): string[] | Promise<string[]>;
-  scanChanges?(): Promise<string[]>;
+  scanChanges?(full?:boolean): Promise<string[]>;
+  readonly inventoryErrors?: ReadonlySet<string>;
+  inventoryUnavailable?(path:string):boolean;
+  blockingEntry?(path:string):Promise<{path:string;caseOnly:boolean}|undefined>;
+  directoryContents?(path:string, retained:(child:string)=>boolean):Promise<'absent'|'empty'|'excluded'|'visible'>;
   modificationTime?(path: string): Promise<number | undefined>;
   read(path: string): Promise<Content | null>;
   /** A mismatch must retain changed contents, at the path or in recoverIncoming's journaled recovery file. */

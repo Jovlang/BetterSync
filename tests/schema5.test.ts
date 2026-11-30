@@ -74,7 +74,7 @@ for(const [createFirst,binary] of [[false,false],[true,false],[false,true]] as c
           assert.deepEqual(await b.host.vault.listFiles(),[old]);
           assert.ok(b.disk.incoming[newName]);
           assert.equal(b.disk.transfers?.[newName],undefined);
-          const wait=()=>activity.failures.get('case\0'+newName);
+          const wait=()=>activity.failures.get('path\0'+newName);
           assert.equal(wait()?.label,'Incoming change: '+newName);
           assert.match(wait()?.failure??'',/different capitalization.*automatically/);
           assert.equal(activity.active.length,0);
