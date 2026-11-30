@@ -1,8 +1,11 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {build} from 'esbuild';
-import {fixture,connection} from './schema5-helpers';
+import {device,fixture,connection,settle} from './schema5-helpers';
 import {hash} from '../src/paths';
+import {rm} from 'node:fs/promises';
+import {join} from 'node:path';
+import type {LocalSyncState} from '../src/types';
 
 async function plugin() {
   const bundle=await build({entryPoints:['src/main.ts'],bundle:true,write:false,format:'esm',platform:'browser',external:['node:fs/promises'],plugins:[{
@@ -146,4 +149,44 @@ test('legacy state must verify before saving configuration, and migration is rep
   await p.configure({});
   await p.progressFiles().save({...state,lastSequence:15});
   assert.equal(attempts,2);assert.equal(saved.settings.url,'https://test.invalid');
+});
+
+test('Retry rebuilds a partially started engine, publishes an offline deletion and arms a single poller',async t=>{
+  const p=await plugin(),f=await fixture(),client=await device(await f.remote());
+  t.after(()=>client.close());
+  await client.host.seed('closed.md',new TextEncoder().encode('before shutdown'));
+  await client.engine.start();await settle(client);await client.engine.stop();
+  await rm(join(client.host.root,'closed.md'));
+  let disk=structuredClone(client.disk);
+  disk.transfers={'pending.bin':{direction:'upload',stage:'chunk-network',active:true,failures:0,paused:false}};
+  let fail=true;
+  p.progressFiles=()=>({load:async()=>structuredClone(disk),save:async(state:LocalSyncState)=>{
+    if(fail)throw Error('disk temporarily unavailable');disk=structuredClone(state);
+  }});
+  const secretName='bettersync-'+'a'.repeat(32);
+  p.settings={...connection,password:'',enabled:true};
+  p.encryptionSetup={version:1,binding:hash(connection.url+'\n'+connection.database),
+    vault:f.key.vaultId,secretName,phase:'ready',operation:'join'};
+  p.setupStorage={load:async()=>p.encryptionSetup};
+  p.app.secretStorage={getSecret:()=>f.code,setSecret:()=>assert.fail('unexpected key write')};
+  p.app.vault={adapter:client.host.adapter,configDir:'.obsidian',getAbstractFileByPath:()=>null};
+  p.app.workspace={getLeavesOfType:()=>[]};
+  p.stateRef={binding:disk.binding,clientId:disk.clientId};
+  p.http=()=>f.wire.http;
+  const timers:Array<()=>void>=[];
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'window');
+  Object.defineProperty(globalThis,'window',{configurable:true,value:{
+    setInterval(fn:()=>void){timers.push(fn);return timers.length;},clearInterval(){}
+  }});
+  t.after(()=>{if(previous)Object.defineProperty(globalThis,'window',previous);else Reflect.deleteProperty(globalThis,'window');});
+  await p.configure({});
+  assert.equal(p.status,'Sync error');assert.equal(timers.length,0);
+  fail=false;await p.retry();
+  assert.equal((await client.remote.getDocument('closed.md'))?.deleted,true);
+  assert.equal(timers.length,1);
+  await p.retry();assert.equal(timers.length,1);
+  await client.host.seed('later.md',new TextEncoder().encode('timer update'));
+  timers[0]!();await p.engine.tick(); // Join the cycle started by the actual interval callback.
+  assert.ok(await client.remote.getDocument('later.md'));
+  await p.engine.stop();
 });

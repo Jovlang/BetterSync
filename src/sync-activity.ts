@@ -9,8 +9,8 @@ export type ActivityEvent =
   | {type:'send';path:string;deleted:boolean}
   | {type:'progress';path:string;done:number;total:number}
   | ({type:'end';completed?:boolean;failure?:string;pending?:boolean} & Work)
-  | {type:'case-wait';path:string;waiting:boolean}
-  | {type:'issue';scope:'setup'|'cycle'|'records';failure?:string};
+  | {type:'path-wait';path:string;reason?:string}
+  | {type:'issue';scope:'setup'|'cycle'|'records'|'inventory'|'cleanup';failure?:string};
 
 export function activityFailure(error:unknown, attempt?:TransferAttempt):string {
   const cause=error instanceof Error && error.cause!==undefined ? error.cause : error;
@@ -38,7 +38,7 @@ export function activityLabel(work:Work):string {
 
 type Issue = {label:string;failure:string};
 type History = {at:number;label:string;failure?:string};
-const scopes = {setup:'Sync setup',cycle:'Sync check',records:'Incoming changes'};
+const scopes = {setup:'Sync setup',cycle:'Sync check',records:'Incoming changes',inventory:'Vault inventory',cleanup:'Temporary downloads'};
 
 /** In-memory only: paths and activity are never persisted, synced or sent to console logs. */
 export class SyncActivity {
@@ -60,10 +60,8 @@ export class SyncActivity {
   }
   accept(event:ActivityEvent) {
     if(event.type==='issue') {this.issue(event.scope,scopes[event.scope],event.failure);return;}
-    if(event.type==='case-wait') {
-      this.issue('case\0'+event.path,'Incoming change: '+event.path,event.waiting
-        ? 'A local item has the same name with different capitalization. BetterSync is waiting for that spelling to clear and will check again automatically.'
-        : undefined);
+    if(event.type==='path-wait') {
+      this.issue('path\0'+event.path,'Incoming change: '+event.path,event.reason);
       return;
     }
     if(event.type==='start') {

@@ -52,6 +52,16 @@ Durable transfer markers contain direction, stage, size, failures, recovery budg
 
 No failed state save permits the following risky operation. Advance baselines/checkpoints only after application or durable retention. Dictionaries preserve prototype-named paths and remain database/key bound. There is no second persistence database.
 
+## Local reconciliation
+
+Each poll keeps prior observations for unreadable paths, defers work under those paths, and continues with healthy files. First-time transfer confirmation requires a complete local listing. A remote containing only authenticated deletion markers permits a confirmed upload. Recreating a previously deleted local path uses the observed tombstone revision as its write precondition.
+
+A clean poll with an unchanged feed cursor skips progress writes. A failed save is retried before further work. Startup rechecks local files. Between startups the inventory schedules at most one extra file for content verification per minute, and starts a new verification pass at most once an hour. This catches missed events from external tools that preserve size and modification time.
+
+When a remote directory is deleted, a local-only hidden child can keep its physical directory in place. A flag on the deletion baseline suppresses republication while only excluded children remain. An empty retained container can be removed, and adding a visible child can recreate the synced directory. If a local file, folder or spelling prevents installation, Sync Activity identifies the occupying path. Renaming one of the conflicting items on a device that holds it lets both items sync.
+
+Periodically, and on startup, the serial engine removes unowned schema-5 download stages from its private staging directory. Only exact staging filenames are eligible. Active journal entries, captured originals and other trash are preserved.
+
 ## Limits and retention
 
 Whole ciphertext/multipart amplification is removed. This is not true filesystem streaming, immediate garbage collection, a hard iOS RSS cap or a text-editor memory guarantee. Native reads/copy/crypto/HTTP can allocate internally. One whole source or verification buffer plus bounded chunk work is the intended application-level binary budget; real-device measurements remain required.

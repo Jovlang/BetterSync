@@ -13,7 +13,9 @@ export class SyncEngine {
   private running?: Promise<void>;
   private stopped = false;
   private blocked = false;
-  private caseWaits = new Set<string>();
+  private pathWaits = new Map<string,string>();
+  private fullScan=true;
+  private nextStageSweep=0;
   private cycleRetry?:ReturnType<typeof nextRetry>;
   private hadConflict = false;
   private cooperating=false;
@@ -51,10 +53,15 @@ export class SyncEngine {
   }
   private ownsRecord(id:string):boolean {return this.remote.ownsRecord?.(id)??id.startsWith('file:');}
   private ownsPath(path:string):boolean {return this.vault.isAllowed(path);}
-  private caseWait(path:string,waiting:boolean):void {
-    if(waiting===this.caseWaits.has(path))return;
-    if(waiting)this.caseWaits.add(path);else this.caseWaits.delete(path);
-    this.ui.activity?.({type:'case-wait',path,waiting});
+  private pathWait(path:string,reason?:string):void {
+    if(this.pathWaits.get(path)===reason)return;
+    if(reason)this.pathWaits.set(path,reason);else this.pathWaits.delete(path);
+    this.ui.activity?.({type:'path-wait',path,reason});
+  }
+  private retained=(path:string)=>this.store.state.files[path]?.retainedDirectory===true;
+  private recheckParent(path:string):void {
+    const name=path.replace(/\/$/,''),parent=name.slice(0,name.lastIndexOf('/')+1);
+    if(this.retained(parent))this.dirty.add(parent);
   }
   /** A one-time inventory also recovers edits/deletions whose events were missed while closed. */
   async start():Promise<void> {
@@ -66,7 +73,8 @@ export class SyncEngine {
         failure:activityFailure(undefined,attempt)});
     }
     const enqueue=(path:string)=>{if(this.ownsPath(path))this.dirty.add(path);};
-    for(const path of await this.vault.listFiles())enqueue(path);
+    this.fullScan=true;
+    if(!this.vault.scanChanges)for(const path of await this.vault.listFiles())enqueue(path);
     // Keep deletion baselines for revision checks, but only recheck them if
     // the path is present locally again or has unfinished work below.
     for(const [path,baseline] of Object.entries(this.store.state.files))if(baseline.hash!==null)enqueue(path);
@@ -87,7 +95,7 @@ export class SyncEngine {
   }
   async stop():Promise<void> {
     this.stopped=true;await this.running;
-    for(const path of this.caseWaits)this.caseWait(path,false);
+    for(const path of this.pathWaits.keys())this.pathWait(path);
     this.remote.release?.();
   }
   async changed(path:string):Promise<void> {
@@ -118,15 +126,28 @@ export class SyncEngine {
         state.feedCheckpointVersion=2;
         await this.store.save();
       }
-      for(const path of await this.vault.scanChanges?.()??[])if(this.ownsPath(path))this.dirty.add(path);
+      if(this.store.needsSave)await this.store.save();
+      for(const path of await this.vault.scanChanges?.(this.fullScan)??[])if(this.ownsPath(path))this.dirty.add(path);
+      this.fullScan=false;
+      const inventoryErrors=this.vault.inventoryErrors;
+      this.ui.activity?.({type:'issue',scope:'inventory',failure:inventoryErrors?.size?
+        'Could not inspect '+([...inventoryErrors][0]||'the vault root')+'. Changes there will retry automatically.':undefined});
       if(!this.store.state.initialized) {
         if(!await this.initialize()) return;
       }
-      // A failed journal save leaves the operation in memory. Re-establish
-      // durability before replay so a later poll cannot bypass that failure.
-      if(Object.keys(this.store.state.incoming).length || Object.keys(this.store.state.rejected??{}).length) await this.store.save();
-      // A persisted incoming operation is completed before advancing any checkpoint.
-      let failed=false;
+      let failed=!!inventoryErrors?.size;
+      if(this.remote.uploadLocal && this.vault.staging?.sweep && Date.now()>=this.nextStageSweep) {
+        const owned=new Set<string>();
+        for(const op of Object.values(state.incoming))if(op.staged)owned.add(op.staged.id);
+        try {
+          await this.vault.staging.sweep(owned);
+          this.nextStageSweep=Date.now()+60000;
+          this.ui.activity?.({type:'issue',scope:'cleanup'});
+        }catch {
+          failed=true;
+          this.ui.activity?.({type:'issue',scope:'cleanup',failure:'Temporary download cleanup failed. Check local storage. BetterSync will retry.'});
+        }
+      }
       for(const p of Object.keys(this.store.state.incoming)) {
         try {await this.finishIncoming(p);}
         catch(error) {if(error instanceof PersistenceFailure || (error instanceof SyncFailure && error.kind==='configuration')) throw error;failed=true;this.ui.log('could not apply queued note');}
@@ -155,8 +176,10 @@ export class SyncEngine {
             failed=true; this.ui.log('could not apply remote note');
           }
         }
-        this.store.state.lastSequence=changes.last_seq;
-        await this.store.save();
+        if(this.store.state.lastSequence!==changes.last_seq) {
+          this.store.state.lastSequence=changes.last_seq;
+          await this.store.save();
+        }
         if((changes.sourceRows??changes.results.length)<200) {caughtUp=true;break;}
       }
       // Drain the remote backlog before authorizing writes, including foreign-protocol checks.
@@ -165,7 +188,7 @@ export class SyncEngine {
       this.mayPoll=true;
       for(const path of [...this.dirty]) {
         if(this.stopped) return;
-        if(this.store.state.incoming[path]) continue;
+        if(this.store.state.incoming[path]||this.vault.inventoryUnavailable?.(path)) continue;
         const id=this.remote.identity ? await this.remote.identity(path) : documentId(path);
         if(Object.hasOwn(this.store.state.rejected??{},id)) {failed=true;continue;}
         this.dirty.delete(path);
@@ -211,18 +234,26 @@ export class SyncEngine {
             (this.store.state.rejected??=Object.create(null))[row.id]={id:row.id,rejected:'invalid-record'};
           }
         }
-        await this.store.save();this.store.state.lastSequence=page.last_seq;await this.store.save();
+        if(page.results.length||this.store.state.lastSequence!==page.last_seq) {
+          this.store.state.lastSequence=page.last_seq;
+          await this.store.save();
+        }
       }
       for(const [path,op] of Object.entries(this.store.state.incoming)) {
-        if(path===exclude||(op.doc.size??0)>65536||(await this.vault.fileSize(path)??0)>65536)continue;
-        try {await this.finishIncoming(path);}catch(error){if(error instanceof PersistenceFailure||error instanceof SyncFailure&&error.kind==='configuration')throw error;}
+        if(path===exclude||this.vault.inventoryUnavailable?.(path)||(op.doc.size??0)>65536)continue;
+        try {
+          if((await this.vault.fileSize(path)??0)<=65536)await this.finishIncoming(path);
+        } catch(error){if(error instanceof PersistenceFailure||error instanceof SyncFailure&&error.kind==='configuration')throw error;}
       }
       for(const path of [...this.dirty]) {
-        if(path===exclude||this.store.state.incoming[path]||(await this.vault.fileSize(path)??0)>65536)continue;
-        const id=this.remote.identity?await this.remote.identity(path):documentId(path);
-        if(Object.hasOwn(this.store.state.rejected??{},id))continue;
-        this.dirty.delete(path);
-        try {await this.push(path);}catch(error){this.dirty.add(path);if(error instanceof PersistenceFailure||error instanceof SyncFailure&&error.kind==='configuration')throw error;}
+        if(path===exclude||this.vault.inventoryUnavailable?.(path)||this.store.state.incoming[path])continue;
+        try {
+          if((await this.vault.fileSize(path)??0)>65536)continue;
+          const id=this.remote.identity?await this.remote.identity(path):documentId(path);
+          if(Object.hasOwn(this.store.state.rejected??{},id))continue;
+          this.dirty.delete(path);
+          await this.push(path);
+        } catch(error){this.dirty.add(path);if(error instanceof PersistenceFailure||error instanceof SyncFailure&&error.kind==='configuration')throw error;}
       }
     } finally {this.cooperating=false;}
   }
@@ -231,15 +262,27 @@ export class SyncEngine {
     const state=this.store.state;
     if(!state.setup) {
       let probe:import('./types').Sequence=0;
+      const localPaths=new Set((await this.vault.listFiles()).filter(path=>this.ownsPath(path)));
+      const deletedBases=new Map<string,string>();
       let hasRemote=false;
       for(;;) {
         const page=await this.remote.getChanges(probe);
-        hasRemote=page.results.some(c=>this.ownsRecord(c.id));
+        for(const row of page.results) {
+          if(!this.ownsRecord(row.id))continue;
+          // Unknown or invalid records cannot establish that the remote is empty.
+          if(row.deleted||!row.doc){hasRemote=true;break;}
+          try {
+            const doc=this.remote.validateIncoming?await this.remote.validateIncoming(row.doc):validateDocument(row.doc);
+            if(!doc.deleted){hasRemote=true;break;}
+            if(localPaths.has(doc.path))deletedBases.set(doc.path,doc._rev!);
+          }catch {hasRemote=true;break;}
+        }
         if(hasRemote || (page.sourceRows??page.results.length)<200) break;
         if(page.last_seq===probe) throw new SyncFailure('data','Could not read the sync database.');
         probe=page.last_seq;
         if(this.stopped) return false;
       }
+      // The probe can span many pages. Confirm against the current local inventory.
       const local=(await this.vault.listFiles()).filter(path=>this.ownsPath(path));
       if(local.length && hasRemote) {
         this.blocked=true;this.ui.status('Sync error');
@@ -254,6 +297,7 @@ export class SyncEngine {
           if(!this.stopped)this.ui.activity?.({type:'issue',scope:'setup',failure:'Initial sync was not confirmed. Select Retry to review it again.'});
           return false;
         }
+        if(direction==='upload')for(const [path,rev] of deletedBases)state.files[path]={rev,hash:null};
         state.setup=direction;
         await this.store.save();
       }
@@ -272,7 +316,7 @@ export class SyncEngine {
     if(own) {
       state.files[doc.path]={rev:doc._rev!,hash:own.digest};
       delete state.incoming[doc.path];if(state.outgoing)delete state.outgoing[doc.path];
-      this.caseWait(doc.path,false);
+      this.pathWait(doc.path);
       await this.store.save();this.dirty.add(doc.path);
       this.ui.activity?.({type:'end',path:doc.path,direction:doc.deleted||doc.path.endsWith('/')?'apply':'download'});
       return;
@@ -287,14 +331,14 @@ export class SyncEngine {
   private async finishIncoming(path:string):Promise<void> {
     const incoming=this.store.state.incoming[path]?.doc;
     const size=incoming?.manifest?incoming.size:incoming?.encrypted?._attachments?.content.length;
-    if(!incoming)return;
-    // Creation may arrive before the old spelling's tombstone. Keep it
-    // journaled without tripping attachment write protection.
-    if(!incoming.deleted&&await this.vault.aliasesLocalPath?.(path)) {
-      this.caseWait(path,true);
+    if(!incoming||this.vault.inventoryUnavailable?.(path))return;
+    const blocker=incoming.deleted?undefined:await this.vault.blockingEntry?.(path);
+    if(blocker) {
+      const detail=blocker.caseOnly?'different capitalization':'an incompatible file or folder';
+      this.pathWait(path,`“${blocker.path}” occupies this path with ${detail}. Rename one item on the device that holds it if both should remain. Sync checks again automatically.`);
       return;
     }
-    this.caseWait(path,false);
+    this.pathWait(path);
     return this.track(path,incoming.deleted||path.endsWith('/')?'apply':'download',async()=>{
       await this.transfers.run(path,'download',()=>this.applyIncoming(path),size===undefined?undefined:incoming.manifest?size:size-16);
       return this.store.state.incoming[path] ? undefined : true;
@@ -310,6 +354,10 @@ export class SyncEngine {
       const {doc,expected}=operation;
       if(doc.path!==path) throw new SyncFailure('data','The incoming path does not match its journal.');
       if(Object.hasOwn(state.rejected??{},doc._id)) throw new SyncFailure('data','This record is quarantined.');
+      if(doc.deleted && path.endsWith('/') && await this.vault.directoryContents?.(path,this.retained)==='excluded') {
+        await this.accept(doc,null,true);
+        return;
+      }
       const applied=await this.remote.applyLocal?.(doc,operation);
       if(applied==='superseded')return;
       if(applied) {
@@ -364,8 +412,9 @@ export class SyncEngine {
       throw error;
     }
   }
-  private async accept(doc:FileDocument,digest:string|null):Promise<void> {
-    this.store.state.files[doc.path]={rev:doc._rev!,hash:digest};
+  private async accept(doc:FileDocument,digest:string|null,retainedDirectory=false):Promise<void> {
+    this.store.state.files[doc.path]={rev:doc._rev!,hash:digest,...(retainedDirectory?{retainedDirectory:true as const}:{})};
+    this.recheckParent(doc.path);
     const pending=this.store.state.incoming[doc.path];
     if(pending && pending.doc._rev!==doc._rev) {
       // If an install completed, its bytes are the baseline for its successor.
@@ -385,12 +434,26 @@ export class SyncEngine {
   }
   private async pushContent(path:string):Promise<boolean|undefined> {
     const base=this.store.state.files[path];
+    if(base?.retainedDirectory && this.vault.directoryContents) {
+      const children=await this.vault.directoryContents(path,this.retained);
+      if(children==='excluded')return false;
+      if(children==='empty' && !await this.vault.compareAndSet(path,await hashAsync('directory'),null)) {
+        this.dirty.add(path);return;
+      }
+      if(children!=='visible') {
+        delete base.retainedDirectory;
+        this.recheckParent(path);
+        await this.store.save();
+        return false;
+      }
+    }
     if(this.remote.uploadLocal) {
       const result=await this.remote.uploadLocal(path,base);
       if(result.kind==='conflict'){await this.receive(result.doc);return;}
       if(result.kind==='changed'){this.dirty.add(path);return;}
       if(result.kind==='accepted') {
         this.store.state.files[path]={rev:result.doc._rev!,hash:result.digest};
+        this.recheckParent(path);
         if(this.store.state.outgoing)delete this.store.state.outgoing[path];
         await this.store.save();
         // Do not retain the uploaded buffer while checking edits made during HTTP.

@@ -267,7 +267,12 @@ export default class BetterSync extends Plugin {
           log:(event,path)=>console.debug('[BetterSync]',event,path??'')
         });
         this.setupIssue();
-        await this.engine.start();
+        try {await this.engine.start();}
+        catch(error) {
+          await this.engine.stop();
+          this.engine=undefined;
+          throw error;
+        }
         if(!this.unloaded) this.timer=window.setInterval(()=>void this.engine?.tick(),3000);
       }catch(error){
         if(this.unloaded)return;
@@ -288,8 +293,8 @@ export default class BetterSync extends Plugin {
     try {await this.client().request('');new Notice('Connected to the sync server.');}
     catch(error){new Notice(error instanceof Error?error.message:'Could not connect to the sync server.');}
   }
-  async retry():Promise<void> {if(this.settings.enabled) {if(this.engine)await this.engine.retry();else await this.configure({});}}
-  private async resume():Promise<void> {if(this.settings.enabled)await this.engine?.tick();}
+  async retry():Promise<void> {await this.config;if(this.settings.enabled) {if(this.engine)await this.engine.retry();else await this.configure({});}}
+  private async resume():Promise<void> {if(this.timer!==undefined)await this.engine?.tick();}
   private clearStartupRetry():void {
     if(this.startupTimer!==undefined){window.clearTimeout(this.startupTimer);this.startupTimer=undefined;}
   }

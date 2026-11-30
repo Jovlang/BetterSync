@@ -54,6 +54,6 @@ test('unchanged Markdown inventory avoids per-file journal writes',async()=>{
     for(let i=0;i<24;i++){const path=`note-${i}.md`;await a.host.seed(path,new TextEncoder().encode('unchanged'));await a.engine.changed(path);}
     await settle(a);let saves=0;a.failSave(()=>{saves++;return false;});
     for(let i=0;i<24;i++)await a.engine.changed(`note-${i}.md`);
-    await a.engine.tick();assert.equal(saves,1,'only the changes-feed checkpoint is written');assert.equal(a.status,'Synced');
+    await a.engine.tick();assert.equal(saves,0,'unchanged cursors and clean state require no writes');assert.equal(a.status,'Synced');
   }finally{await a.close();}
 });
