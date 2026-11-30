@@ -97,7 +97,9 @@ export class EncryptedRemote implements Remote {
       const m=await decryptMetadata(this.crypto,latest,this.wire.allowed);
       if(latest.salt===op.salt&&this.sameVersion(m,op.metadata))return {kind:'accepted',doc:await this.logical(latest),digest:op.digest};
     }
-    if((await ctx.vault.fileSize?.(path)??0)>INLINE_FILE_BYTES)this.wire.assertChunkAvailable();
+    const large=(await ctx.vault.fileSize?.(path)??0)>INLINE_FILE_BYTES;
+    if(large)this.wire.assertChunkAvailable();
+    const sourceStat=large?await ctx.vault.sourceStat?.(path):undefined;
     await ctx.stage(path,'local-read');
     let content=await this.timed('read',()=>ctx.vault.read(path));
     if(content!==null)validateContent(path,content);
@@ -155,7 +157,17 @@ export class EncryptedRemote implements Remote {
           }
           if(ctx.stopped()) {await ctx.store.save();return {kind:'changed'};}
           if(op.next-checkpointNext>=4||performance.now()-checkpoint>=1000||op.next===op.metadata.chunks.length) {
-            await ctx.store.save();await ctx.cooperate(path);checkpoint=performance.now();checkpointNext=op.next;
+            await ctx.store.save();
+            await ctx.cooperate(path);
+            if(sourceStat) {
+              const current=await ctx.vault.sourceStat!(path);
+              if(!current||current.size!==sourceStat.size||current.mtime!==sourceStat.mtime) {
+                delete outgoing[path];
+                await ctx.store.save();
+                return {kind:'changed'};
+              }
+            }
+            checkpoint=performance.now();checkpointNext=op.next;
           }
         }
         // Drop all source references before reading the live source again.

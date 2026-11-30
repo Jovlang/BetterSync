@@ -1,6 +1,7 @@
 import {decodeBinary, rawHash, documentId, hashAsync, validateContent} from './paths';
 import {preserveConflict} from './conflict-handler';
 import {validateDocument} from './couch-client';
+import {INLINE_FILE_BYTES} from './encrypted-protocol';
 import {StateStore, PersistenceFailure} from './local-state';
 import {TransferSafety} from './transfer-safety';
 import {activityFailure, type ActivityDirection} from './sync-activity';
@@ -149,7 +150,7 @@ export class SyncEngine {
         }
       }
       for(const p of Object.keys(this.store.state.incoming)) {
-        try {await this.finishIncoming(p);}
+        try {await this.finishIncoming(p,true);}
         catch(error) {if(error instanceof PersistenceFailure || (error instanceof SyncFailure && error.kind==='configuration')) throw error;failed=true;this.ui.log('could not apply queued note');}
       }
       // Incoming operations are durably queued before application. A failed file
@@ -328,7 +329,7 @@ export class SyncEngine {
     if(this.cooperating&&((doc.size??0)>65536||(await this.vault.fileSize?.(doc.path)??0)>65536))return;
     await this.finishIncoming(doc.path);
   }
-  private async finishIncoming(path:string):Promise<void> {
+  private async finishIncoming(path:string,replay=false):Promise<void> {
     const incoming=this.store.state.incoming[path]?.doc;
     const size=incoming?.manifest?incoming.size:incoming?.encrypted?._attachments?.content.length;
     if(!incoming||this.vault.inventoryUnavailable?.(path))return;
@@ -340,7 +341,19 @@ export class SyncEngine {
     }
     this.pathWait(path);
     return this.track(path,incoming.deleted||path.endsWith('/')?'apply':'download',async()=>{
-      await this.transfers.run(path,'download',()=>this.applyIncoming(path),size===undefined?undefined:incoming.manifest?size:size-16);
+      let successor:FileDocument|undefined;
+      await this.transfers.run(path,'download',async()=>{
+        if(replay && incoming.manifest && (size??0)>INLINE_FILE_BYTES) {
+          // A resumed journal can predate the next feed poll. Check before
+          // reading the staged prefix or requesting any of its remaining chunks.
+          await this.stageFor(path,'chunk-network',size);
+          const current=await this.remote.getDocument(path);
+          if(!current)throw new SyncFailure('data','The queued manifest is missing from the server.');
+          if(current._rev!==incoming._rev){successor=current;return;}
+        }
+        await this.applyIncoming(path);
+      },size===undefined?undefined:incoming.manifest?size:size-16);
+      if(successor)await this.receive(successor);
       return this.store.state.incoming[path] ? undefined : true;
     });
   }
