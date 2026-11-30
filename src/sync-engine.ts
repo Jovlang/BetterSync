@@ -110,6 +110,14 @@ export class SyncEngine {
     this.mayPoll=false;
     this.ui.status('Syncing…');
     try {
+      const state=this.store.state;
+      if(this.remote.uploadLocal && state.feedCheckpointVersion===undefined) {
+        // Older builds could checkpoint a revision and then lose its incoming entry.
+        // Replay current manifests through normal conflict handling, keeping all baselines.
+        state.lastSequence=0;
+        state.feedCheckpointVersion=2;
+        await this.store.save();
+      }
       for(const path of await this.vault.scanChanges?.()??[])if(this.ownsPath(path))this.dirty.add(path);
       if(!this.store.state.initialized) {
         if(!await this.initialize()) return;
@@ -289,7 +297,7 @@ export class SyncEngine {
     this.caseWait(path,false);
     return this.track(path,incoming.deleted||path.endsWith('/')?'apply':'download',async()=>{
       await this.transfers.run(path,'download',()=>this.applyIncoming(path),size===undefined?undefined:incoming.manifest?size:size-16);
-      return true;
+      return this.store.state.incoming[path] ? undefined : true;
     });
   }
   private async applyIncoming(path:string):Promise<void> {
@@ -303,6 +311,7 @@ export class SyncEngine {
       if(doc.path!==path) throw new SyncFailure('data','The incoming path does not match its journal.');
       if(Object.hasOwn(state.rejected??{},doc._id)) throw new SyncFailure('data','This record is quarantined.');
       const applied=await this.remote.applyLocal?.(doc,operation);
+      if(applied==='superseded')return;
       if(applied) {
         for(const copy of applied.conflicts)this.dirty.add(copy);
         if(applied.conflicts.length){this.hadConflict=true;this.ui.notice('Sync conflict. Both versions were kept.');}
@@ -357,7 +366,13 @@ export class SyncEngine {
   }
   private async accept(doc:FileDocument,digest:string|null):Promise<void> {
     this.store.state.files[doc.path]={rev:doc._rev!,hash:digest};
-    delete this.store.state.incoming[doc.path];
+    const pending=this.store.state.incoming[doc.path];
+    if(pending && pending.doc._rev!==doc._rev) {
+      // If an install completed, its bytes are the baseline for its successor.
+      pending.expected=digest;
+    } else {
+      delete this.store.state.incoming[doc.path];
+    }
     await this.store.save();
   }
   private async push(path:string):Promise<void> {

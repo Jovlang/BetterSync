@@ -12,18 +12,19 @@ export interface TransferAttempt {
 }
 export interface LocalSyncState {
   version: 1; clientId: string; binding: string; initialized: boolean;
-  setup?: 'upload' | 'download'; lastSequence: Sequence;
+  setup?: 'upload' | 'download'; lastSequence: Sequence; feedCheckpointVersion?: 2;
   files: Record<string, Baseline>; incoming: Record<string, Incoming>;
   rejected?: Record<string, unknown>;
   transfers?: Record<string, TransferAttempt>;
   outgoing?:Record<string,import('./encrypted-protocol').Outgoing>;
 }
 export interface RemoteChanges { results: {seq: Sequence; id: string; doc?: unknown; deleted?: boolean}[]; last_seq: Sequence; pending?: number; sourceRows?: number }
+export type LocalApplyResult = {digest:string|null;conflicts:string[]} | 'superseded' | undefined;
 export interface Remote {
   bindTransfer?(context:TransferContext):void;
   uploadLocal?(path:string,base?:Baseline):Promise<UploadResult>;
   reconcileIncoming?(doc:FileDocument):Promise<{digest:string|null}|undefined>;
-  applyLocal?(doc:FileDocument,operation:Incoming):Promise<{digest:string|null;conflicts:string[]}|undefined>;
+  applyLocal?(doc:FileDocument,operation:Incoming):Promise<LocalApplyResult>;
   finishLocal?(doc:FileDocument):Promise<void>;
   release?():void;
   observeTransfer?(observer: (stage: string, size?: number) => Promise<void>): void;
