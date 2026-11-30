@@ -12,6 +12,7 @@ import {base64url,randomBytes,frame,CRYPTO_DOMAIN} from '../src/crypto';
 import {syncPath,validPath,MAX_FILE_BYTES} from '../src/paths';
 import {authenticateConfiguration} from '../src/encryption-setup';
 import {PersistenceFailure} from '../src/local-state';
+import {SyncActivity} from '../src/sync-activity';
 import {createConfiguration as oldConfiguration,importRecoveryCode as oldKey,generateRecoveryCode as oldCode} from '../src/legacy/encryption-setup';
 
 test('schema 5 independent AES-GCM decoding, bounded view, context substitution and plaintext-bypass rejection',async()=>{
@@ -42,7 +43,8 @@ test('schema 5 independent AES-GCM decoding, bounded view, context substitution 
 for(const [createFirst,binary] of [[false,false],[true,false],[false,true]] as const) {
   test(`case-only rename converges on three clients (${createFirst?'create first':'delete first'}, ${binary?'chunked attachment':'note'})`,async()=>{
     const f=await fixture();
-    const [a,b,c]=await Promise.all(Array.from({length:3},async()=>device(await f.remote(),undefined,undefined,true))) as
+    let activity=new SyncActivity();
+    const [a,b,c]=await Promise.all(Array.from({length:3},async(_,i)=>device(await f.remote(),undefined,i===1?event=>activity.accept(event):undefined,true))) as
       [Awaited<ReturnType<typeof device>>,Awaited<ReturnType<typeof device>>,Awaited<ReturnType<typeof device>>];
     const ext=binary?'bin':'md';
     const old=(createFirst?'refile':'Refile')+'.'+ext,newName=(createFirst?'Refile':'refile')+'.'+ext;
@@ -72,8 +74,16 @@ for(const [createFirst,binary] of [[false,false],[true,false],[false,true]] as c
           assert.deepEqual(await b.host.vault.listFiles(),[old]);
           assert.ok(b.disk.incoming[newName]);
           assert.equal(b.disk.transfers?.[newName],undefined);
+          const wait=()=>activity.failures.get('case\0'+newName);
+          assert.equal(wait()?.label,'Incoming change: '+newName);
+          assert.match(wait()?.failure??'',/different capitalization.*automatically/);
+          assert.equal(activity.active.length,0);
+          await b.engine.tick();
+          assert.equal(activity.recent.filter(item=>item.label===wait()?.label).length,1);
+          activity=new SyncActivity();
           await b.restart();
           assert.ok(b.disk.incoming[newName],'the deferred create survives restart');
+          assert.ok(wait(),'the explanation is reconstructed after restart');
         }
       };
       await a.engine.tick();
@@ -90,6 +100,7 @@ for(const [createFirst,binary] of [[false,false],[true,false],[false,true]] as c
         assert.equal(d.status,'Synced',JSON.stringify({device:[a,b,c].indexOf(d),logs:d.logs,transfers:d.disk.transfers,rejected:d.disk.rejected}));
       }
       assert.equal(f.wire.manifestPuts,before+2,'one creation and one tombstone, with no sync loop');
+      assert.equal(activity.failures.size,0,'the wait clears when the rename converges');
       assert.equal((await a.remote.getDocument(old))?.deleted,true);
     } finally {await Promise.all([a.close(),b.close(),c.close()]);}
   });

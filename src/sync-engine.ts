@@ -13,6 +13,7 @@ export class SyncEngine {
   private running?: Promise<void>;
   private stopped = false;
   private blocked = false;
+  private caseWaits = new Set<string>();
   private cycleRetry?:ReturnType<typeof nextRetry>;
   private hadConflict = false;
   private cooperating=false;
@@ -50,6 +51,11 @@ export class SyncEngine {
   }
   private ownsRecord(id:string):boolean {return this.remote.ownsRecord?.(id)??id.startsWith('file:');}
   private ownsPath(path:string):boolean {return this.vault.isAllowed(path);}
+  private caseWait(path:string,waiting:boolean):void {
+    if(waiting===this.caseWaits.has(path))return;
+    if(waiting)this.caseWaits.add(path);else this.caseWaits.delete(path);
+    this.ui.activity?.({type:'case-wait',path,waiting});
+  }
   /** A one-time inventory also recovers edits/deletions whose events were missed while closed. */
   async start():Promise<void> {
     this.stopped = false;
@@ -79,7 +85,11 @@ export class SyncEngine {
     }
     if(changed)await this.store.save();
   }
-  async stop():Promise<void> { this.stopped=true; await this.running;this.remote.release?.(); }
+  async stop():Promise<void> {
+    this.stopped=true;await this.running;
+    for(const path of this.caseWaits)this.caseWait(path,false);
+    this.remote.release?.();
+  }
   async changed(path:string):Promise<void> {
     if (!this.ownsPath(path) || this.stopped) return;
     // Events enqueue work without concurrent whole-file reads.
@@ -254,6 +264,7 @@ export class SyncEngine {
     if(own) {
       state.files[doc.path]={rev:doc._rev!,hash:own.digest};
       delete state.incoming[doc.path];if(state.outgoing)delete state.outgoing[doc.path];
+      this.caseWait(doc.path,false);
       await this.store.save();this.dirty.add(doc.path);
       this.ui.activity?.({type:'end',path:doc.path,direction:doc.deleted||doc.path.endsWith('/')?'apply':'download'});
       return;
@@ -271,7 +282,11 @@ export class SyncEngine {
     if(!incoming)return;
     // Creation may arrive before the old spelling's tombstone. Keep it
     // journaled without tripping attachment write protection.
-    if(!incoming.deleted&&await this.vault.aliasesLocalPath?.(path))return;
+    if(!incoming.deleted&&await this.vault.aliasesLocalPath?.(path)) {
+      this.caseWait(path,true);
+      return;
+    }
+    this.caseWait(path,false);
     return this.track(path,incoming.deleted||path.endsWith('/')?'apply':'download',async()=>{
       await this.transfers.run(path,'download',()=>this.applyIncoming(path),size===undefined?undefined:incoming.manifest?size:size-16);
       return true;

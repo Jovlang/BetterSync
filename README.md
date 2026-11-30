@@ -2,12 +2,12 @@
 
 Small Obsidian plugin for synchronizing vault files and directories through one self-hosted CouchDB database. Designed for desktop, laptop and phone, with no master client and no device registry.
 
-**Status: 0.5.13 schema-5 prerelease; full device acceptance remains open.** Repeated network timeouts no longer put attachment transfers into a manual safety pause. Existing 0.5.x installations keep their database; older schema-4 installations still require a fresh test vault and database. See [release notes](docs/RELEASE-0.5.13.md) and [remaining device checks](docs/CHUNKED-TRANSFER-VERIFICATION.md).
+**Status: 0.5.14 schema-5 prerelease; full device acceptance remains open.** Sync Activity now explains when an incoming change is waiting on a case-only path collision. Existing 0.5.x installations keep their database; older schema-4 installations still require a fresh test vault and database. See [release notes](docs/RELEASE-0.5.14.md) and [remaining device checks](docs/CHUNKED-TRANSFER-VERIFICATION.md).
 
 ## Install the test build
 
 1. Use a disposable test vault and a dedicated, empty CouchDB database.
-2. Install `Jovlang/BetterSync` via BRAT using the `0.5.13` prerelease tag, or copy the release's `main.js` and `manifest.json` into `<vault>/.obsidian/plugins/bettersync/` on each device and reload Obsidian. Enable BetterSync under Community plugins.
+2. Install `Jovlang/BetterSync` via BRAT using the `0.5.14` prerelease tag, or copy the release's `main.js` and `manifest.json` into `<vault>/.obsidian/plugins/bettersync/` on each device and reload Obsidian. Enable BetterSync under Community plugins.
 3. Use Obsidian 1.12.3 or later (public binary append support is required). Enter the HTTPS server URL, database, username and password. Test the connection, select **Set up encryption**, save the recovery code outside the vault, then enable Sync. On other devices, enter the same recovery code.
 4. On the device containing your notes, confirm **Upload**. Start the other devices with empty vaults and confirm **Download**.
 5. Run [the three-device acceptance checklist](docs/ACCEPTANCE.md).

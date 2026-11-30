@@ -9,6 +9,7 @@ export type ActivityEvent =
   | {type:'send';path:string;deleted:boolean}
   | {type:'progress';path:string;done:number;total:number}
   | ({type:'end';completed?:boolean;failure?:string;pending?:boolean} & Work)
+  | {type:'case-wait';path:string;waiting:boolean}
   | {type:'issue';scope:'setup'|'cycle'|'records';failure?:string};
 
 export function activityFailure(error:unknown, attempt?:TransferAttempt):string {
@@ -59,6 +60,12 @@ export class SyncActivity {
   }
   accept(event:ActivityEvent) {
     if(event.type==='issue') {this.issue(event.scope,scopes[event.scope],event.failure);return;}
+    if(event.type==='case-wait') {
+      this.issue('case\0'+event.path,'Incoming change: '+event.path,event.waiting
+        ? 'A local item has the same name with different capitalization. BetterSync is waiting for that spelling to clear and will check again automatically.'
+        : undefined);
+      return;
+    }
     if(event.type==='start') {
       this.active.push({path:event.path,direction:event.direction,checking:event.checking});
       this.revision++;return;
