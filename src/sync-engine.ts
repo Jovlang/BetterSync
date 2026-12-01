@@ -284,12 +284,14 @@ export class SyncEngine {
       }
       for(const [path,op] of Object.entries(this.store.state.incoming)) {
         if(path===exclude||this.vault.inventoryUnavailable?.(path)||(op.doc.size??0)>65536)continue;
+        if((this.vault.inventoryFileSize?.(path)??0)>65536)continue;
         try {
           if((await this.vault.fileSize(path)??0)<=65536)await this.finishIncoming(path);
         } catch(error){if(error instanceof PersistenceFailure||error instanceof SyncFailure&&error.kind==='configuration')throw error;}
       }
       for(const path of [...this.dirty]) {
         if(path===exclude||this.vault.inventoryUnavailable?.(path)||this.store.state.incoming[path])continue;
+        if((this.vault.inventoryFileSize?.(path)??0)>65536)continue;
         try {
           if((await this.vault.fileSize(path)??0)>65536)continue;
           const id=this.remote.identity?await this.remote.identity(path):documentId(path);

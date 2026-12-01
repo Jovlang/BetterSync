@@ -70,6 +70,7 @@ export interface VaultClient {
   aliasesLocalPath?(path:string):Promise<boolean>;
   sourceStat?(path:string):Promise<{size:number;mtime:number}|null>;
   fileSize?(path: string): Promise<number | null>;
+  inventoryFileSize?(path:string):number|undefined;
   /** Recover an interrupted binary replacement before inspecting local contents. */
   recoverIncoming?(path:string, expectedHash:string|null, preserve:(content:Content)=>Promise<void>):Promise<void>;
   listFiles(): string[] | Promise<string[]>;
