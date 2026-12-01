@@ -16,6 +16,7 @@ export class SyncActivityModal extends Modal {
       return this.contentEl.createEl('ul');
     };
     const active=list('Syncing now'),failed=list('Unresolved failures'),recent=list('Recent activity');
+    const reports=list('Attachment diagnostics');
     this.contentEl.createEl('p',{text:'Activity stays on this device and is cleared when BetterSync reloads.'});
     let revision=-1;
     const render=()=>{
@@ -23,7 +24,7 @@ export class SyncActivityModal extends Modal {
       if(status.textContent!==current)status.setText(current);
       if(revision===this.activity.revision)return;
       revision=this.activity.revision;
-      for(const section of [active,failed,recent])section.empty();
+      for(const section of [active,failed,recent,reports])section.empty();
       for(const item of this.activity.active) {
         active.createEl('li',{text:activityLabel(item)+(item.percent===undefined||item.applying?'':` — ${item.percent}% transferred`)});
       }
@@ -31,6 +32,15 @@ export class SyncActivityModal extends Modal {
       for(const item of this.activity.recent) {
         recent.createEl('li',{text:`${new Date(item.at).toLocaleString()} — ${item.label} — ${item.failure??'Completed'}`});
       }
+      for(const item of this.activity.reports) {
+        const row=reports.createEl('li',{text:item.label+' '});
+        const button=row.createEl('button',{text:'Copy report'});
+        button.onclick=async()=>{
+          try {await navigator.clipboard.writeText(item.report);button.setText('Copied');}
+          catch {const field=row.createEl('textarea');field.value=item.report;field.select();}
+        };
+      }
+      if(!reports.childElementCount)reports.createEl('li',{text:'No attachment reports yet.'});
       if(!active.childElementCount)active.createEl('li',{text:'No file transfer in progress.'});
       if(!failed.childElementCount)failed.createEl('li',{text:'No unresolved failures.'});
       if(!recent.childElementCount)recent.createEl('li',{text:'No recent activity.'});

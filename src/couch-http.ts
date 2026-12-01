@@ -1,9 +1,11 @@
+import type {TransferTimings} from './transfer-timings';
 import type {Connection, Http, HttpResponse} from './couch-client';
 import {SyncFailure, PendingTransferFailure} from './types';
 import {PendingRequestFailure} from './http';
 
 /** Shared portable HTTP boundary for legacy sync and draft encrypted setup. */
 export class CouchHttp {
+  timing?:TransferTimings;
   private base: string;
   private headers: Record<string, string>;
   constructor(connection: Connection, private http: Http) {
@@ -18,8 +20,10 @@ export class CouchHttp {
   async request(path: string, method = 'GET', body?: unknown, contentType = 'application/json', responseType: 'json' | 'binary' = 'json'): Promise<unknown> {
     let response: HttpResponse;
     try {
-      response = await this.http(this.base + path, method, {...this.headers, 'Content-Type': contentType},
-        body instanceof ArrayBuffer ? body : body === undefined ? undefined : JSON.stringify(body), responseType);
+      const payload=body instanceof ArrayBuffer ? body : body === undefined ? undefined : JSON.stringify(body);
+      const send=()=>this.http(this.base + path, method, {...this.headers, 'Content-Type': contentType},
+        payload, responseType);
+      response=await (this.timing?this.timing.timed('http',send):send());
     } catch(error) {
       if(error instanceof PendingRequestFailure)throw new PendingTransferFailure();
       throw new SyncFailure('temporary', 'Offline. Changes will sync when the server is available again.');

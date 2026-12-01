@@ -1,3 +1,4 @@
+import type {TransferTimings} from './transfer-timings';
 import type {Connection,Http} from './couch-client';
 import {CouchHttp} from './couch-http';
 import {CouchConfiguration} from './couch-configuration';
@@ -12,6 +13,8 @@ import {validPath} from './paths';
 export class EncryptedCouch {
   private transport:CouchHttp;
   private constructor(connection:Connection,private http:Http,readonly crypto:VaultCrypto,readonly allowed:(path:string)=>boolean) {this.transport=new CouchHttp(connection,http);}
+  private timing?:TransferTimings;
+  setTiming(timing:TransferTimings) {this.timing=timing;this.transport.timing=timing;}
   static async connect(connection:Connection,http:Http,crypto:VaultCrypto,allowed:(path:string)=>boolean) {
     await authenticateConfiguration(crypto,await new CouchConfiguration(connection,http).getConfiguration());
     return new EncryptedCouch(connection,http,crypto,allowed);
@@ -65,7 +68,7 @@ export class EncryptedCouch {
   async downloadChunk(c:ChunkContext):Promise<ArrayBuffer> {
     this.assertChunkAvailable(true);const raw=await this.raw(c.metadata.chunks[c.index]!);
     if(raw===null)throw new SyncFailure('data','A required encrypted part is missing. Pending work is retained.');
-    return openChunk(this.crypto,c,raw);
+    return openChunk(this.crypto,c,raw,this.timing);
   }
   async changes(since:Sequence) {
     if(!(typeof since==='number'&&Number.isSafeInteger(since)&&since>=0)&&!(typeof since==='string'&&since.length>0&&since.length<=8192))invalid();

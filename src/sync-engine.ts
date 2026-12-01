@@ -1,3 +1,4 @@
+import {TransferSample,cooperativeYield} from './transfer-timings';
 import {decodeBinary, rawHash, documentId, hashAsync, validateContent} from './paths';
 import {preserveConflict} from './conflict-handler';
 import {validateDocument} from './couch-client';
@@ -9,6 +10,7 @@ import {nextRetry} from './retry-delay';
 import {PendingTransferFailure, SyncFailure, type FileDocument, type Remote, type VaultClient, type EngineUI, type Content} from './types';
 
 export class SyncEngine {
+  private inventoryMs=0;
   private dirty = new Set<string>();
   private transfers:TransferSafety;
   private running?: Promise<void>;
@@ -23,12 +25,17 @@ export class SyncEngine {
   private mayPoll=false;
   private lastCooperativePoll=0;
   constructor(private vault:VaultClient, private remote:Remote, private store:StateStore, private ui:EngineUI) {
+    vault.timing=store.timing=remote.timing;
     this.transfers=new TransferSafety(store,ui,!!remote.uploadLocal);
     remote.observeTransfer?.((stage,size)=>this.transfers.stage(stage,size));
     remote.bindTransfer?.({vault,store,stage:(path,stage,size)=>this.stageFor(path,stage,size),
       sending:(path,deleted)=>this.ui.activity?.({type:'send',path,deleted}),
-      progress:(path,done,total)=>ui.activity?.({type:'progress',path,done,total}),
-      cooperate:path=>this.cooperate(path),stopped:()=>this.stopped,log:event=>ui.log(event)});
+      progress:(path,done,total)=>{
+        const sample=remote.timing?.active;
+        if(sample){sample.firstOffset??=done;sample.lastOffset=done;}
+        ui.activity?.({type:'progress',path,done,total});
+      },
+      cooperate:path=>remote.timing?remote.timing.timed('cooperate',()=>this.cooperate(path)):this.cooperate(path),stopped:()=>this.stopped,log:event=>ui.log(event)});
     if(remote.stateBinding && store.state.binding!==remote.stateBinding)
       throw new SyncFailure('configuration','Sync progress belongs to a different vault, key or database.');
   }
@@ -36,16 +43,43 @@ export class SyncEngine {
     if(stage==='local-write')this.ui.activity?.({type:'stage',path});
     return this.transfers.stageFor(path,stage,size);
   }
-  private async track(path:string,direction:ActivityDirection,operation:()=>Promise<boolean|undefined>):Promise<void> {
+  private async track(path:string,direction:ActivityDirection,operation:()=>Promise<boolean|undefined>,size?:number):Promise<void> {
+    const timing=this.remote.timing,parent=timing?.active;
+    const attachment=size!==undefined&&direction!=='apply'&&(size>INLINE_FILE_BYTES||!path.endsWith('.md')&&!path.endsWith('/'));
+    const sample=timing&&attachment?new TransferSample():undefined;
+    if(timing)timing.active=sample;
+    let outcome='failed',show=false;
     this.ui.activity?.({type:'start',path,direction,checking:direction==='upload'});
     try {
       const result=await operation();
+      outcome=result===true?'completed':'pending';
+      show=result===true||sample?.firstOffset!==undefined;
+      const queued=parent?.queuedNotes.get(direction+' '+path);
+      if(parent&&result===true&&queued!==undefined){
+        const name=direction==='upload'?'noteEditToCommit':'noteObservedToApply';
+        const total=parent.totals[name]??={calls:0,ms:0};
+        total.calls++;total.ms+=performance.now()-queued;
+        parent.queuedNotes.delete(direction+' '+path);
+      }
       this.ui.activity?.({type:'end',path,direction,completed:result===true,pending:result===undefined});
     } catch(error) {
       const attempt=this.store.state.transfers?.[path];
       const waiting=error instanceof SyncFailure && error.message==='Attachment retry is waiting for backoff.';
+      show=!waiting && !(error instanceof SyncFailure && error.message==='Attachment transfer is paused. Use Retry.');
       this.ui.activity?.({type:'end',path,direction,failure:waiting?undefined:activityFailure(error,attempt),pending:waiting});
       throw error;
+    } finally {
+      if(timing)timing.active=parent;
+      if(sample&&show) {
+        const elapsedMs=performance.now()-sample.start;
+        const transferredBytes=size!==undefined&&size<=INLINE_FILE_BYTES&&outcome==='completed'
+          ?size:(sample.lastOffset??0)-(sample.firstOffset??0);
+        const report=JSON.stringify({scope:'transfer attempt',direction,outcome,sizeBytes:size,transferredBytes,elapsedMs,
+          MBps:transferredBytes/elapsedMs/1000,precedingInventoryMs:this.inventoryMs,
+          pendingNoteObservations:sample.queuedNotes.size,totals:sample.totals,pairElapsedMs:sample.pairMs,httpLatencyMs:sample.httpMs},null,2);
+        this.ui.log(`transfer performance scope=attempt direction=${direction} bytes=${transferredBytes} elapsed_ms=${Math.round(elapsedMs)}`);
+        this.ui.activity?.({type:'diagnostic',path,direction,outcome,report});
+      }
     }
   }
   private showRejected():void {
@@ -101,6 +135,9 @@ export class SyncEngine {
   }
   async changed(path:string):Promise<void> {
     if (!this.ownsPath(path) || this.stopped) return;
+    const sample=this.remote.timing?.active;
+    if(sample&&path.endsWith('.md')&&!sample.queuedNotes.has('upload '+path))
+      sample.queuedNotes.set('upload '+path,performance.now());
     // Events enqueue work without concurrent whole-file reads.
     this.dirty.add(path);
   }
@@ -128,7 +165,9 @@ export class SyncEngine {
         await this.store.save();
       }
       if(this.store.needsSave)await this.store.save();
+      const inventoryStart=performance.now();
       for(const path of await this.vault.scanChanges?.(this.fullScan)??[])if(this.ownsPath(path))this.dirty.add(path);
+      this.inventoryMs=performance.now()-inventoryStart;
       this.fullScan=false;
       const inventoryErrors=this.vault.inventoryErrors;
       this.ui.activity?.({type:'issue',scope:'inventory',failure:inventoryErrors?.size?
@@ -215,7 +254,7 @@ export class SyncEngine {
   }
   /** A bounded work opportunity within the same serial cycle, never a second loop. */
   private async cooperate(exclude:string):Promise<void> {
-    await new Promise(resolve=>setTimeout(resolve,0));
+    await cooperativeYield(this.remote.timing);
     if(this.stopped||this.cooperating||!this.vault.fileSize)return;
     this.cooperating=true;
     try {
@@ -228,8 +267,11 @@ export class SyncEngine {
             if(row.deleted)throw new SyncFailure('data','Unsupported deletion.');
             const doc=this.remote.validateIncoming?await this.remote.validateIncoming(row.doc):validateDocument(row.doc);
             if(this.store.state.rejected)delete this.store.state.rejected[row.id];
-            if(this.store.state.files[doc.path]?.rev!==doc._rev&&this.store.state.incoming[doc.path]?.doc._rev!==doc._rev)
+            if(this.store.state.files[doc.path]?.rev!==doc._rev&&this.store.state.incoming[doc.path]?.doc._rev!==doc._rev) {
               this.store.state.incoming[doc.path]={doc,expected:this.store.state.files[doc.path]?.hash??null};
+              if(doc.path.endsWith('.md')&&(doc.size??0)<=65536)
+                this.remote.timing?.active?.queuedNotes.set('download '+doc.path,performance.now());
+            }
           } catch(error) {
             if(error instanceof PersistenceFailure||error instanceof SyncFailure&&error.kind==='configuration')throw error;
             (this.store.state.rejected??=Object.create(null))[row.id]={id:row.id,rejected:'invalid-record'};
@@ -355,7 +397,7 @@ export class SyncEngine {
       },size===undefined?undefined:incoming.manifest?size:size-16);
       if(successor)await this.receive(successor);
       return this.store.state.incoming[path] ? undefined : true;
-    });
+    },size);
   }
   private async applyIncoming(path:string):Promise<void> {
     // Bounded diagnostic stages: never log the path, payload, raw exception or key.
@@ -438,12 +480,12 @@ export class SyncEngine {
     await this.store.save();
   }
   private async push(path:string):Promise<void> {
+    const size=await this.vault.fileSize?.(path);
     return this.track(path,'upload',async()=>{
-      const size=await this.vault.fileSize?.(path);
       let result:boolean|undefined;
       await this.transfers.run(path,'upload',async()=>{result=await this.pushContent(path);},size);
       return result;
-    });
+    },size??undefined);
   }
   private async pushContent(path:string):Promise<boolean|undefined> {
     const base=this.store.state.files[path];

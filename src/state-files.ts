@@ -1,3 +1,4 @@
+import type {TransferTimings} from './transfer-timings';
 import type {LocalSyncState} from './types';
 import {hash} from './paths';
 
@@ -57,9 +58,11 @@ export class StateFiles {
     if(!await this.adapter.exists(path))return {exists:false,snapshot:null};
     return {exists:true,snapshot:decode(await this.adapter.read(path))};
   }
-  private async verifiedWrite(path:string,raw:string) {
+  private async verifiedWrite(path:string,raw:string,timing?:TransferTimings) {
+    const start=performance.now();
     await this.adapter.write(path,raw);
     if(await this.adapter.read(path)!==raw)throw new Error('Sync progress could not be verified after writing.');
+    timing?.record('verifiedWriteReadback',performance.now()-start);
   }
   async load(ref?:StateReference):Promise<LocalSyncState|undefined> {
     this.current=undefined;this.backedUp=undefined;
@@ -90,24 +93,27 @@ export class StateFiles {
     this.current=undefined;this.backedUp=undefined;
     await this.save(state);
   }
-  async save(state:LocalSyncState):Promise<void> {
+  async save(state:LocalSyncState,timing?:TransferTimings):Promise<void> {
     const previous=this.current;
     if(!validState(state)||(previous&&!matches(previous.state,state)))throw new Error('Invalid sync progress.');
     const generation=(previous?.generation??0)+1;
     if(!Number.isSafeInteger(generation))throw new Error('Sync progress generation exhausted.');
     // Reuse the exact serialized state for the format-1 digest and envelope.
     // Validate what JSON actually preserved before replacing either file.
+    const started=performance.now();
     const stateJson=JSON.stringify(state);
+    timing?.record('checkpointSerialize',performance.now()-started);
     const savedState:unknown=JSON.parse(stateJson);
     if(!validState(savedState))throw new Error('Could not encode sync progress.');
     const digest=hash(`[${generation},${stateJson}]`);
     const raw=`{"format":1,"generation":${generation},"state":${stateJson},"digest":${JSON.stringify(digest)}}`;
+    timing?.record('checkpointEncodeValidateDigest',performance.now()-started);
     if(previous&&this.backedUp!==previous.raw) {
-      await this.verifiedWrite(this.backup,previous.raw);
+      await this.verifiedWrite(this.backup,previous.raw,timing);
       // If the primary write tears, retry must not rewrite the only good copy.
       this.backedUp=previous.raw;
     }
-    await this.verifiedWrite(this.primary,raw);
+    await this.verifiedWrite(this.primary,raw,timing);
     // Do not alias the engine's mutable in-memory state.
     this.current={generation,state:savedState,raw};
   }

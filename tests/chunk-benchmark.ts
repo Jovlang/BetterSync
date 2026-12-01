@@ -3,19 +3,34 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
+import {diskHost} from './encrypted-filesystem';
+import {StateFiles} from '../src/state-files';
+import {StateStore,freshState} from '../src/local-state';
+import {SyncEngine} from '../src/sync-engine';
 import {fixture,device,connection} from './schema5-helpers';
 import {EncryptedRemote} from '../src/encrypted-remote';
 import {syncPath} from '../src/paths';
 import {CHUNK_BYTES,MAX_CHUNK_DOCUMENT_BYTES} from '../src/encrypted-protocol';
 import type {Http} from '../src/couch-client';
+// Use the production verified checkpoint writer for the physical-device control.
+async function attachmentHost(remote:EncryptedRemote) {
+  const host=await diskHost();
+  await host.adapter.mkdir('.obsidian');
+  const files=new StateFiles(host.adapter,'.obsidian');
+  const store=new StateStore(freshState(remote.stateBinding),(state,timing)=>files.save(state,timing));
+  const engine=new SyncEngine(host.vault,remote,store,{status:()=>{},notice:()=>{},log:()=>{},confirm:async d=>d,
+    activity:event=>{if(event.type==='diagnostic')console.log(event.report.replace(/\n/g,''));}});
+  return {host,engine,remote,get disk(){return store.state;},close:async()=>{await engine.stop();await host.cleanup();}};
+}
 const mode=process.argv[2]??'all';
-if(!['all','large','notes','latency'].includes(mode))throw new Error('Use all, large, notes or latency.');
-const cases=mode==='latency'?[{size:88*1048576,rtt:50},{size:88*1048576,rtt:100}]:[8*1048576,32*1048576,88000000,88*1048576,200*1048576].map(size=>({size,rtt:0}));
+if(!['all','large','notes','latency','attachment'].includes(mode))throw new Error('Use all, large, notes, latency or attachment.');
+const cases=mode==='attachment'?[{size:83_000_000,rtt:0}]:mode==='latency'?[{size:88*1048576,rtt:50},{size:88*1048576,rtt:100}]:[8*1048576,32*1048576,88000000,88*1048576,200*1048576].map(size=>({size,rtt:0}));
 if(mode!=='notes')for(const {size,rtt} of cases) {
   const f=await fixture();let requests=0;
   const http:Http=async(...args)=>{requests++;if(rtt)await new Promise(r=>setTimeout(r,rtt));return f.wire.http(...args);};
   const remote=()=>EncryptedRemote.connect(connection,http,f.key,syncPath);
-  const a=await device(await remote()),b=await device(await remote());
+  const makeHost=mode==='attachment'?attachmentHost:device;
+  const a=await makeHost(await remote()),b=await makeHost(await remote());
   let peakRss=0;const sampler=setInterval(()=>{peakRss=Math.max(peakRss,process.memoryUsage().rss);},20);
   try {
     await a.engine.start();await b.engine.start();
@@ -23,6 +38,12 @@ if(mode!=='notes')for(const {size,rtt} of cases) {
     // Deterministic nonconstant bytes; encryption/transport do not compress them.
     for(let i=0;i<source.length;i++)source[i]=(i*31+(i>>>8))&255;
     const expected=createHash('sha256').update(source).digest('hex');await a.host.seed('benchmark.mov',source);source=undefined;
+    if(mode==='attachment')f.wire.afterPut=async doc=>{
+      if(doc._id.startsWith('c5:')&&f.wire.chunkPuts===2) {
+        await a.host.seed('probe.md',new TextEncoder().encode('probe'));
+        await a.engine.changed('probe.md');
+      }
+    };
     requests=0;await a.engine.changed('benchmark.mov');const start=performance.now();await a.engine.tick();const uploadMs=performance.now()-start,uploadRequests=requests;
     requests=0;const download=performance.now();await b.engine.tick();const downloadMs=performance.now()-download;
     assert.equal(createHash('sha256').update(await readFile(join(b.host.root,'benchmark.mov'))).digest('hex'),expected);

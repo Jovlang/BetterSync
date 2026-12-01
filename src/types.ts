@@ -21,6 +21,7 @@ export interface LocalSyncState {
 export interface RemoteChanges { results: {seq: Sequence; id: string; doc?: unknown; deleted?: boolean}[]; last_seq: Sequence; pending?: number; sourceRows?: number }
 export type LocalApplyResult = {digest:string|null;conflicts:string[]} | 'superseded' | undefined;
 export interface Remote {
+  timing?:import('./transfer-timings').TransferTimings;
   bindTransfer?(context:TransferContext):void;
   uploadLocal?(path:string,base?:Baseline):Promise<UploadResult>;
   reconcileIncoming?(doc:FileDocument):Promise<{digest:string|null}|undefined>;
@@ -61,6 +62,7 @@ export interface BinaryStaging {
   deleteLocal(path:string,expected:string|null,clientId:string):Promise<string[]>;
 }
 export interface VaultClient {
+  timing?:import('./transfer-timings').TransferTimings;
   staging?:BinaryStaging;
   /** Single source of truth for paths owned by this vault's sync scope. */
   isAllowed(path:string):boolean;

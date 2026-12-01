@@ -151,7 +151,9 @@ for(const size of [0,1,INLINE_FILE_BYTES-1,INLINE_FILE_BYTES,INLINE_FILE_BYTES+1
 test('chunked transfers publish plaintext byte progress to local activity',async()=>{
   const f=await fixture(),size=2*CHUNK_BYTES+17;
   const uploads:number[]=[],downloads:number[]=[];
+  const reports=new Map<string,string>();
   const observe=(values:number[]):EngineUI['activity']=>event=>{
+    if(event.type==='diagnostic')reports.set(event.direction,event.report);
     if(event.type==='progress'&&event.path==='progress.bin') {
       assert.equal(event.total,size);
       values.push(event.done);
@@ -165,6 +167,25 @@ test('chunked transfers publish plaintext byte progress to local activity',async
     await a.engine.changed('progress.bin');await settle(a,b);
     assert.deepEqual(uploads,[0,2*CHUNK_BYTES,size]);
     assert.deepEqual(downloads,[0,2*CHUNK_BYTES,size]);
+    for(const direction of ['upload','download']) {
+      const raw=reports.get(direction)!;
+      assert.ok(!raw.includes('progress.bin'));
+      const report=JSON.parse(raw);
+      assert.equal(report.transferredBytes,size);
+      assert.equal(report.outcome,'completed');
+      assert.equal(report.totals.chunkPair.calls,2);
+      assert.equal(report.pairElapsedMs.length,2);
+      assert.equal(report.httpLatencyMs.length,report.totals.http.calls);
+      assert.ok(report.totals.pairHttpWall.ms<=report.totals.chunkPair.ms);
+      assert.ok(report.totals.checkpointClone.calls>0);
+      if(direction==='download'){
+        assert.equal(report.totals.base64Decode.calls,3);
+        assert.equal(report.totals.decrypt.calls,3);
+        assert.equal(report.totals.stagingRawHash.calls,1);
+        assert.equal(report.totals.installedBaselineHash.calls,1);
+        assert.equal(report.totals.adapterRead.calls,2);
+      }
+    }
     assert.equal(a.status,'Synced');assert.equal(b.status,'Synced');
   } finally {await a.close();await b.close();}
 });

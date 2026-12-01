@@ -5,6 +5,7 @@ export type ActivityDirection = 'upload' | 'download' | 'apply';
 type Work = {path: string; direction: ActivityDirection; applying?: boolean; checking?: boolean; deleting?: boolean; percent?: number};
 export type ActivityEvent =
   | ({type:'start'} & Work)
+  | {type:'diagnostic';path:string;direction:ActivityDirection;outcome:string;report:string}
   | {type:'stage';path:string}
   | {type:'send';path:string;deleted:boolean}
   | {type:'progress';path:string;done:number;total:number}
@@ -44,6 +45,7 @@ const scopes = {setup:'Sync setup',cycle:'Sync check',records:'Incoming changes'
 export class SyncActivity {
   readonly active:Work[]=[];
   readonly failures=new Map<string,Issue>();
+  readonly reports:{label:string;report:string}[]=[];
   readonly recent:History[]=[];
   revision=0;
   constructor(private now=Date.now,private historyLimit=50) {}
@@ -59,6 +61,11 @@ export class SyncActivity {
     this.revision++;
   }
   accept(event:ActivityEvent) {
+    if(event.type==='diagnostic') {
+      this.reports.unshift({label:activityLabel(event)+' — '+event.outcome,report:event.report});
+      if(this.reports.length>10)this.reports.pop();
+      this.revision++;return;
+    }
     if(event.type==='issue') {this.issue(event.scope,scopes[event.scope],event.failure);return;}
     if(event.type==='path-wait') {
       this.issue('path\0'+event.path,'Incoming change: '+event.path,event.reason);

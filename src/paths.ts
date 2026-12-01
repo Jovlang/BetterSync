@@ -1,3 +1,4 @@
+import {TransferTimings,cooperativeYield} from './transfer-timings';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 // Multiples of three keep padding confined to the final block. Feed base64
@@ -55,22 +56,22 @@ export function rawHash(bytes:ArrayBuffer):string {return bytesToHex(sha256(new 
 /** Incremental CPU work with bounded scratch space; the adapter still owns a whole-file buffer.
  * Preserve the legacy base64 digest used by baselines and conflict names exactly.
  */
-export async function hashAsync(content:string|ArrayBuffer|null):Promise<string|null> {
+export async function hashAsync(content:string|ArrayBuffer|null,timing?:TransferTimings):Promise<string|null> {
   if(!(content instanceof ArrayBuffer))return hash(content);
   const digest=sha256.create(),bytes=new Uint8Array(content),scratch=new Uint8Array(Math.ceil(Math.min(bytes.length,BASE64_BLOCK)/3)*4);
   let deadline=performance.now()+8;
   for(let i=0;i<bytes.length;i+=BASE64_BLOCK) {
     digest.update(base64Block(bytes,i,scratch));
-    if(performance.now()>=deadline) {await new Promise(resolve=>setTimeout(resolve,0));deadline=performance.now()+8;}
+    if(performance.now()>=deadline) {await cooperativeYield(timing);deadline=performance.now()+8;}
   }
   return bytesToHex(digest.digest());
 }
-export async function rawHashAsync(buffer:ArrayBuffer):Promise<string> {
+export async function rawHashAsync(buffer:ArrayBuffer,timing?:TransferTimings):Promise<string> {
   const digest=sha256.create(),bytes=new Uint8Array(buffer);
   let deadline=performance.now()+8;
   for(let i=0;i<bytes.length;i+=65536) {
     digest.update(bytes.subarray(i,i+65536));
-    if(performance.now()>=deadline) {await new Promise(resolve=>setTimeout(resolve,0));deadline=performance.now()+8;}
+    if(performance.now()>=deadline) {await cooperativeYield(timing);deadline=performance.now()+8;}
   }
   return bytesToHex(digest.digest());
 }

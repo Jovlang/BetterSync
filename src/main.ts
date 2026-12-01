@@ -259,7 +259,7 @@ export default class BetterSync extends Plugin {
         if(!loaded)await files.save(state);
         if(!this.stateRef)await this.persist(undefined,stateReference(state));
         this.state=state;
-        const store=new StateStore(state,snapshot=>files.save(snapshot));
+        const store=new StateStore(state,(snapshot,timing)=>files.save(snapshot,timing));
         this.engine=new SyncEngine(vault,remote,store,{
           status:s=>this.setStatus(s),notice:m=>{new Notice(m,8000);},
           activity:event=>this.activity.accept(event),

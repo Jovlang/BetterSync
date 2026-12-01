@@ -1,3 +1,4 @@
+import type {TransferTimings} from './transfer-timings';
 /** Schema 5: authenticated manifests and independently authenticated immutable chunks. */
 import {VaultCrypto, EncryptionError, CRYPTO_DOMAIN, base64url, unbase64url, base64urlLength, randomBytes} from './crypto';
 import {MAX_FILE_BYTES, rawHashAsync, validPath} from './paths';
@@ -54,11 +55,11 @@ export function validateEncryptedRecord(value:unknown):EncryptedRecord {
   if(d.inline!==undefined)base64urlLength(d.inline,16,INLINE_FILE_BYTES+16);
   return {...d} as unknown as EncryptedRecord;
 }
-export async function prepareMetadata(path:string,bytes:ArrayBuffer|undefined,deleted:boolean,mtime:number):Promise<LogicalMetadata> {
+export async function prepareMetadata(path:string,bytes:ArrayBuffer|undefined,deleted:boolean,mtime:number,timing?:TransferTimings):Promise<LogicalMetadata> {
   const live=!deleted&&!path.endsWith('/');
   if(live!==(bytes instanceof ArrayBuffer)||(bytes&&bytes.byteLength>MAX_FILE_BYTES))invalid();
   const size=bytes?.byteLength??0,large=live&&size>INLINE_FILE_BYTES;
-  return validateMetadata({path,kind:path.endsWith('/')?'directory':'file',deleted,mtime,size,hash:bytes?await rawHashAsync(bytes):null,
+  return validateMetadata({path,kind:path.endsWith('/')?'directory':'file',deleted,mtime,size,hash:bytes?await rawHashAsync(bytes,timing):null,
     version:live?base64url(randomBytes(32)):null,chunks:large?Array.from({length:Math.ceil(size/CHUNK_BYTES)},()=> 'c5:'+base64url(randomBytes(16))):[],
     contentNonce:live&&!large?base64url(new Uint8Array(12)):null});
 }
@@ -106,9 +107,11 @@ export class EncryptedChunk {
     return new EncryptedChunk(record);
   }
 }
-export async function openChunk(crypto:VaultCrypto,c:ChunkContext,value:unknown):Promise<ArrayBuffer> {
+export async function openChunk(crypto:VaultCrypto,c:ChunkContext,value:unknown,timing?:TransferTimings):Promise<ArrayBuffer> {
   const aad=context(c),r=object(value);exact(r,['_id','_rev','schema','protocol','nonce','ciphertext']);
   if(r.schema!==5||r.protocol!==CRYPTO_DOMAIN||r._id!==c.metadata.chunks[c.index]||!revision(r._rev)||!r._rev.startsWith('1-'))invalid();
-  unbase64url(r.nonce,12);const bytes=unbase64url(r.ciphertext,chunkLength(c)+16).buffer;
-  return crypto.open(c.fileId,c.salt,'chunk',r.nonce as string,bytes,aad);
+  unbase64url(r.nonce,12);const decode=()=>unbase64url(r.ciphertext,chunkLength(c)+16).buffer;
+  const bytes=timing?timing.sync('base64Decode',decode):decode();
+  const decrypt=()=>crypto.open(c.fileId,c.salt,'chunk',r.nonce as string,bytes,aad);
+  return timing?timing.timed('decrypt',decrypt):decrypt();
 }
