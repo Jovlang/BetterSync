@@ -1,3 +1,4 @@
+import {TransferTimings,cooperativeYield} from './transfer-timings';
 import type {Connection,Http} from './couch-client';
 import {EncryptedCouch} from './encrypted-couch';
 import {VaultCrypto,base64url,randomBytes,unbase64url} from './crypto';
@@ -8,23 +9,13 @@ import {sha256} from '@noble/hashes/sha2.js';
 import {bytesToHex} from '@noble/hashes/utils.js';
 import {preserveConflict} from './conflict-handler';
 import {SyncFailure,type Remote,type FileDocument,type Content,type Sequence,type TransferContext,type Baseline,type UploadResult,type LocalApplyResult,type Incoming} from './types';
-type TimedStage='read'|'baselineHash'|'metadata'|'encrypt'|'uploadRequest'|'downloadRequest'|'append'|'verify'|'install';
-
 export class EncryptedRemote implements Remote {
   private context?:TransferContext;
   readonly diagnostics={sourceBytes:0,peakSourceBytes:0,maxChunkBytes:0,uploadedChunks:0,downloadedChunks:0};
-  readonly timings:Partial<Record<TimedStage,{calls:number;ms:number}>>={};
-  private async timed<T>(stage:TimedStage,operation:()=>Promise<T>):Promise<T> {
-    const start=performance.now();
-    try {return await operation();}finally{const total=this.timings[stage]??={calls:0,ms:0};total.calls++;total.ms+=performance.now()-start;}
-  }
-  private report(direction:'upload'|'download',size:number) {
-    if(!Number.isSafeInteger(size)||size<=INLINE_FILE_BYTES)return;
-    const stages=Object.entries(this.timings).map(([name,t])=>`${name}_ms=${Math.round(t.ms)} ${name}_calls=${t.calls}`).join(' ');
-    const journal=this.ctx().store.diagnostics;
-    this.ctx().log(`transfer performance scope=session direction=${direction} bytes=${size} ${stages} journal_saves=${journal.saves} journal_clone_ms=${Math.round(journal.cloneMs)} journal_write_ms=${Math.round(journal.writeMs)}`);
-  }
-  private constructor(private wire:EncryptedCouch,private crypto:VaultCrypto,readonly stateBinding:string) {}
+  readonly timing=new TransferTimings();
+  readonly timings=this.timing.totals;
+  private timed=this.timing.timed.bind(this.timing);
+  private constructor(private wire:EncryptedCouch,private crypto:VaultCrypto,readonly stateBinding:string) {wire.setTiming(this.timing);}
   static async connect(connection:Connection,http:Http,crypto:VaultCrypto,allowed:(p:string)=>boolean) {
     const wire=await EncryptedCouch.connect(connection,http,crypto,allowed);
     return new EncryptedRemote(wire,crypto,await crypto.stateBinding(JSON.stringify([new URL(connection.url).href.replace(/\/$/,''),connection.database])));
@@ -104,7 +95,7 @@ export class EncryptedRemote implements Remote {
     let content=await this.timed('read',()=>ctx.vault.read(path));
     if(content!==null)validateContent(path,content);
     await ctx.stage(path,'source-hash',content instanceof ArrayBuffer?content.byteLength:undefined);
-    const digest=await this.timed('baselineHash',()=>hashAsync(content));
+    const digest=await this.timed('baselineHash',()=>hashAsync(content,this.timing));
     if(digest===(base?.hash??null)) {if(op){delete outgoing[path];await ctx.store.save();}return {kind:'unchanged'};}
     // Unchanged inventory must not cost a network request per file.
     if(latest===undefined)latest=await this.wire.get(path);
@@ -113,12 +104,11 @@ export class EncryptedRemote implements Remote {
     let bytes:ArrayBuffer|undefined=content===null||path.endsWith('/')?undefined:content instanceof ArrayBuffer?content:
       path.endsWith('.md')?new TextEncoder().encode(content).buffer:decodeBinary(content);
     const deleted=content===null;content=null;
-    const sourceSize=bytes?.byteLength??0;
     const mtime=await ctx.vault.modificationTime?.(path)??Date.now();
     try {
       this.diagnostics.sourceBytes=bytes?.byteLength??0;this.diagnostics.peakSourceBytes=Math.max(this.diagnostics.peakSourceBytes,this.diagnostics.sourceBytes);
-      if(!op||op.digest!==digest||op.base!==base?.rev||op.metadata.size!==(bytes?.byteLength??0)||op.metadata.hash!==(bytes?await rawHashAsync(bytes):null)) {
-        const metadata=await this.timed('metadata',()=>prepareMetadata(path,bytes,deleted,mtime));
+      if(!op||op.digest!==digest||op.base!==base?.rev||op.metadata.size!==(bytes?.byteLength??0)||op.metadata.hash!==(bytes?await rawHashAsync(bytes,this.timing):null)) {
+        const metadata=await this.timed('metadata',()=>prepareMetadata(path,bytes,deleted,mtime,this.timing));
         op={id:await this.identity(path),salt:base64url(randomBytes(32)),metadata,digest,base:base?.rev,next:0};outgoing[path]=op;
         if(!metadata.chunks.length)op.prepared=await sealManifest(this.crypto,metadata,op.salt,bytes);
         await ctx.store.save();
@@ -136,8 +126,8 @@ export class EncryptedRemote implements Remote {
           // then advance only its contiguous successful prefix; a later member
           // may already exist remotely and is authenticated on the next retry.
           ctx.sending?.(path,false);
-          const pair=await Promise.allSettled(Array.from({length:Math.min(2,op.metadata.chunks.length-first)},(_,offset)=>
-            this.sendChunk(op,first+offset,source)));
+          const pair=await this.timed('chunkPair',()=>Promise.allSettled(Array.from({length:Math.min(2,op.metadata.chunks.length-first)},(_,offset)=>
+            this.sendChunk(op,first+offset,source))));
           let failure:unknown,failed=false,contiguous=true;
           for(const result of pair) {
             if(result.status==='rejected') {if(!failed)failure=result.reason;failed=true;contiguous=false;continue;}
@@ -184,11 +174,11 @@ export class EncryptedRemote implements Remote {
         }
         throw error;
       }
-    } finally {bytes=undefined;this.release();this.report('upload',sourceSize);}
+    } finally {bytes=undefined;this.release();}
   }
   private async currentDigest(path:string) {
     const content=await this.timed('read',()=>this.ctx().vault.read(path));
-    return this.timed('baselineHash',()=>hashAsync(content));
+    return this.timed('baselineHash',()=>hashAsync(content,this.timing));
   }
   private async sendChunk(op:Outgoing,index:number,source:ArrayBuffer) {
     const c={fileId:op.id,salt:op.salt,metadata:op.metadata,index};
@@ -207,13 +197,10 @@ export class EncryptedRemote implements Remote {
     if(await stage.size(s.id)!==s.offset)return null;
     const bytes=new Uint8Array(await stage.read(s.id));
     if(bytes.byteLength!==s.offset)return null;
-    for(let i=0;i<bytes.length;i+=CHUNK_BYTES) {h.update(bytes.subarray(i,i+CHUNK_BYTES));await new Promise(resolve=>setTimeout(resolve,0));}
+    for(let i=0;i<bytes.length;i+=CHUNK_BYTES) {this.timing.sync('prefixHash',()=>h.update(bytes.subarray(i,i+CHUNK_BYTES)));await cooperativeYield(this.timing);}
     if(bytesToHex(h.clone().digest())!==s.prefixHash)return null;return h;
   }
   async applyLocal(value:FileDocument,operation:Incoming):Promise<LocalApplyResult> {
-    try {return await this.applyLocalMeasured(value,operation);}finally{this.report('download',value.size??0);}
-  }
-  private async applyLocalMeasured(value:FileDocument,operation:Incoming):Promise<LocalApplyResult> {
     const doc=await this.validateIncoming(value),r=doc.manifest!,m=await decryptMetadata(this.crypto,r,this.wire.allowed);
     const binary=m.kind==='file'&&!doc.path.endsWith('.md');
     if(!m.chunks.length&&!binary)return undefined;
@@ -246,14 +233,14 @@ export class EncryptedRemote implements Remote {
       // A fixed pair bounds response/plaintext retention. Settle both before
       // writing or yielding to other work; never leave an unobserved rejection
       // or let an out-of-order result advance the durable contiguous prefix.
-      const pair=await Promise.allSettled(Array.from({length:Math.min(2,m.chunks.length-first)},(_,offset)=>
-        this.timed('downloadRequest',()=>this.wire.downloadChunk({fileId:r._id,salt:r.salt,metadata:m,index:first+offset}))));
+      const pair=await this.timed('chunkPair',()=>Promise.allSettled(Array.from({length:Math.min(2,m.chunks.length-first)},(_,offset)=>
+        this.timed('downloadRequest',()=>this.wire.downloadChunk({fileId:r._id,salt:r.salt,metadata:m,index:first+offset})))));
       for(const result of pair)if(result.status==='rejected')throw result.reason;
       for(const result of pair) {
         if(ctx.stopped())throw new SyncFailure('temporary','Transfer suspended.');
         if(result.status!=='fulfilled')invalid();
         const bytes=result.value,stageId=s.id;
-        await this.timed('append',()=>stage.append(stageId,bytes));h.update(new Uint8Array(bytes));
+        await this.timed('append',()=>stage.append(stageId,bytes));this.timing.sync('prefixHash',()=>h!.update(new Uint8Array(bytes)));
         s.next++;s.offset+=bytes.byteLength;s.prefixHash=bytesToHex(h.clone().digest());
         this.diagnostics.downloadedChunks++;ctx.log(`transfer download stage=chunk-staged bytes=${m.size} chunk=${s.next}/${m.chunks.length}`);
       }

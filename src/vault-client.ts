@@ -1,7 +1,27 @@
+import type {TransferTimings} from './transfer-timings';
 import {FileSystemAdapter, TFile, MarkdownView, Platform, type App} from 'obsidian';
 import {hash, hashAsync, rawHashAsync, markdown, syncPath, MAX_FILE_BYTES, decodeBinary, validateContent} from './paths';
 import type {VaultClient, Content, BinaryStaging, FileInspection} from './types';
 export class ObsidianVault implements VaultClient {
+  timing?:TransferTimings;
+  private timed<T>(name:string,operation:()=>Promise<T>) {
+    return this.timing?this.timing.timed(name,operation):operation();
+  }
+  private stat(...args:Parameters<App['vault']['adapter']['stat']>) {
+    return this.timed('adapterStat',()=>this.app.vault.adapter.stat(...args));
+  }
+  private readBinary(...args:Parameters<App['vault']['adapter']['readBinary']>) {
+    return this.timed('adapterRead',()=>this.app.vault.adapter.readBinary(...args));
+  }
+  private readText(...args:Parameters<App['vault']['adapter']['read']>) {
+    return this.timed('adapterRead',()=>this.app.vault.adapter.read(...args));
+  }
+  private appendBinary(...args:Parameters<App['vault']['adapter']['appendBinary']>) {
+    return this.timed('adapterAppend',()=>this.app.vault.adapter.appendBinary(...args));
+  }
+  private copy(...args:Parameters<App['vault']['adapter']['copy']>) {
+    return this.timed('adapterCopy',()=>this.app.vault.adapter.copy(...args));
+  }
   private inventory=new Map<string,string>();
   readonly inventoryErrors=new Set<string>();
   private nextVerification=Date.now()+60000;
@@ -25,7 +45,7 @@ export class ObsidianVault implements VaultClient {
     let parent='';
     for(const name of targetPath.split('/')) {
       const target=parent?parent+'/'+name:name;
-      const stat=await adapter.stat(target);
+      const stat=await this.stat(target);
       if(!stat)return;
       const listing=await adapter.list(parent);
       const folder=stat.type==='folder';
@@ -42,12 +62,22 @@ export class ObsidianVault implements VaultClient {
   async aliasesLocalPath(path:string):Promise<boolean> {
     return (await this.blockingEntry(path))?.caseOnly===true;
   }
-  private async inspectDisk(path:string):Promise<FileInspection> {
-    const stat=await this.app.vault.adapter.stat(path);
+  private async inspectionBytes(path:string) {
+    const stat=await this.stat(path);
     if(!stat||stat.type!=='file'||stat.size>MAX_FILE_BYTES)throw new Error('Missing or oversized staged file.');
-    const bytes=await this.app.vault.adapter.readBinary(path);
+    const bytes=await this.readBinary(path);
     if(bytes.byteLength>MAX_FILE_BYTES)throw new Error('File exceeds 200 MiB.');
-    return {size:bytes.byteLength,raw:await rawHashAsync(bytes),digest:(await hashAsync(bytes))!};
+    return bytes;
+  }
+  private async installedDigest(path:string) {
+    const bytes=await this.inspectionBytes(path);
+    return (await this.timed('installedBaselineHash',()=>hashAsync(bytes,this.timing)))!;
+  }
+  private async inspectStage(id:string):Promise<FileInspection> {
+    const bytes=await this.inspectionBytes(this.stagePath(id));
+    const raw=await this.timed('stagingRawHash',()=>rawHashAsync(bytes,this.timing));
+    const digest=(await this.timed('stagingBaselineHash',()=>hashAsync(bytes,this.timing)))!;
+    return {size:bytes.byteLength,raw,digest};
   }
   readonly staging:BinaryStaging={
     sweep:async owned=>{
@@ -60,11 +90,11 @@ export class ObsidianVault implements VaultClient {
       }
     },
     reset:async id=>{this.assertStagingSupport();const p=this.stagePath(id);await this.parents(p);await this.app.vault.adapter.writeBinary(p,new ArrayBuffer(0));},
-    append:async(id,bytes)=>{this.assertStagingSupport();if(bytes.byteLength>256*1024)throw new Error('Oversized staging append.');await this.app.vault.adapter.appendBinary(this.stagePath(id),bytes);},
-    read:async id=>{const p=this.stagePath(id),s=await this.app.vault.adapter.stat(p);if(!s||s.size>MAX_FILE_BYTES)throw new Error('Invalid stage.');return this.app.vault.adapter.readBinary(p);},
-    readText:async id=>this.app.vault.adapter.read(this.stagePath(id)),
-    size:async id=>(await this.app.vault.adapter.stat(this.stagePath(id)))?.size??null,
-    inspect:async id=>this.inspectDisk(this.stagePath(id)),
+    append:async(id,bytes)=>{this.assertStagingSupport();if(bytes.byteLength>256*1024)throw new Error('Oversized staging append.');await this.appendBinary(this.stagePath(id),bytes);},
+    read:async id=>{const p=this.stagePath(id),s=await this.stat(p);if(!s||s.size>MAX_FILE_BYTES)throw new Error('Invalid stage.');return this.readBinary(p);},
+    readText:async id=>this.readText(this.stagePath(id)),
+    size:async id=>(await this.stat(this.stagePath(id)))?.size??null,
+    inspect:async id=>this.inspectStage(id),
     remove:async id=>{const p=this.stagePath(id);if(await this.app.vault.adapter.exists(p))await this.app.vault.adapter.remove(p);},
     install:async(path,id,expected,digest,mtime,client)=>this.installStaged(path,id,expected,digest,mtime,client),
     deleteLocal:async(path,expected,client)=>this.deleteStaged(path,expected,client)
@@ -74,11 +104,11 @@ export class ObsidianVault implements VaultClient {
     const name=stem+'.sync-conflict-'+client.slice(0,8)+'-'+digest.slice(0,24);
     for(let i=0;i<100;i++) {
       const candidate=name+(i?'-'+i:'')+ext;
-      if(await this.app.vault.adapter.exists(candidate)) {if((await this.inspectDisk(candidate)).digest===digest)return candidate;continue;}
+      if(await this.app.vault.adapter.exists(candidate)) {if((await this.installedDigest(candidate))===digest)return candidate;continue;}
       await this.parents(candidate);
-      try {await this.app.vault.adapter.copy(source,candidate);}
+      try {await this.copy(source,candidate);}
       catch(error) {if(await this.app.vault.adapter.exists(candidate))continue;throw error;}
-      if((await this.inspectDisk(candidate)).digest!==digest)throw new Error('Conflict copy verification failed.');return candidate;
+      if((await this.installedDigest(candidate))!==digest)throw new Error('Conflict copy verification failed.');return candidate;
     }
     throw new Error('Could not preserve conflict.');
   }
@@ -89,23 +119,23 @@ export class ObsidianVault implements VaultClient {
     await this.parents(path);await this.parents(backup);
     // Recover the captured original before inspecting/accepting the destination.
     if(await a.exists(backup)) {
-      const old=await this.inspectDisk(backup);
-      if(old.digest!==expected)conflicts.push(await this.preserveDisk(path,backup,old.digest,client));
-      if(!await a.exists(path))await a.copy(backup,path);
+      const old=await this.installedDigest(backup);
+      if(old!==expected)conflicts.push(await this.preserveDisk(path,backup,old,client));
+      if(!await a.exists(path))await this.copy(backup,path);
       await a.remove(backup);
     }
-    const stat=await a.stat(path);
+    const stat=await this.stat(path);
     if(stat&&stat.type!=='file')throw new Error('A folder occupies the destination.');
-    if(stat&&(await this.inspectDisk(path)).digest===digest)return {matched:true,conflicts};
+    if(stat&&(await this.installedDigest(path))===digest)return {matched:true,conflicts};
     if(stat) {
       await a.rename(path,backup);
-      const captured=await this.inspectDisk(backup);
-      if(captured.digest!==expected)conflicts.push(await this.preserveDisk(path,backup,captured.digest,client));
+      const captured=await this.installedDigest(backup);
+      if(captured!==expected)conflicts.push(await this.preserveDisk(path,backup,captured,client));
     }
-    try {await a.copy(this.stagePath(id),path);}
+    try {await this.copy(this.stagePath(id),path);}
     catch(error) {if(error&&typeof error==='object'&&'code' in error&&error.code==='EEXIST')return {matched:false,conflicts};throw error;}
-    await a.appendBinary(path,new ArrayBuffer(0),{mtime});
-    if((await this.inspectDisk(path)).digest!==digest)return {matched:false,conflicts};
+    await this.appendBinary(path,new ArrayBuffer(0),{mtime});
+    if((await this.installedDigest(path))!==digest)return {matched:false,conflicts};
     if(await a.exists(backup))await a.remove(backup);
     return {matched:true,conflicts};
   }
@@ -115,17 +145,17 @@ export class ObsidianVault implements VaultClient {
     await this.parents(backup);
     // A previous replacement or deletion may have captured edits before termination.
     if(await a.exists(backup)) {
-      const captured=await this.inspectDisk(backup);
-      if(captured.digest!==expected)conflicts.push(await this.preserveDisk(path,backup,captured.digest,client));
+      const captured=await this.installedDigest(backup);
+      if(captured!==expected)conflicts.push(await this.preserveDisk(path,backup,captured,client));
       await a.trashLocal(backup);
     }
     if(await this.blockingEntry(path))return conflicts;
-    const stat=await a.stat(path);
+    const stat=await this.stat(path);
     // A file tombstone must not remove a replacement directory.
     if(!stat||stat.type!=='file')return conflicts;
     await a.rename(path,backup);
-    const captured=await this.inspectDisk(backup);
-    if(captured.digest!==expected)conflicts.push(await this.preserveDisk(path,backup,captured.digest,client));
+    const captured=await this.installedDigest(backup);
+    if(captured!==expected)conflicts.push(await this.preserveDisk(path,backup,captured,client));
     await a.trashLocal(backup);
     // Any new file created at the original path stays dirty for the next cycle.
     return conflicts;
@@ -134,13 +164,13 @@ export class ObsidianVault implements VaultClient {
   // read and digest still protect against aliases and timestamp-preserving writes.
   async sourceStat(path:string):Promise<{size:number;mtime:number}|null> {
     if(!this.isAllowed(path))throw new Error('Unsupported path.');
-    const stat=await this.app.vault.adapter.stat(path);
+    const stat=await this.stat(path);
     return stat?.type==='file'?{size:stat.size,mtime:stat.mtime}:null;
   }
   async fileSize(path:string):Promise<number|null> {
     if(!this.isAllowed(path))throw new Error('Unsupported path.');
     if(await this.blockingEntry(path))return null;
-    const stat=await this.app.vault.adapter.stat(path);
+    const stat=await this.stat(path);
     return stat?.type==='file'?stat.size:null;
   }
   isAllowed(path:string):boolean {
@@ -167,7 +197,7 @@ export class ObsidianVault implements VaultClient {
         const visible=listing.files.some(p=>this.isAllowed(p))||listing.folders.some(p=>this.isAllowed(p));
         record(path,visible?'visible':listing.files.length||listing.folders.length?'excluded':'empty');
       } else {
-        const stat=await this.app.vault.adapter.stat(path);
+        const stat=await this.stat(path);
         if(stat)record(path,stat.mtime+':'+stat.size);
       }
     },failed);
@@ -195,7 +225,7 @@ export class ObsidianVault implements VaultClient {
   async directoryContents(path:string,retained:(child:string)=>boolean):Promise<'absent'|'empty'|'excluded'|'visible'> {
     if(!path.endsWith('/')||!this.isAllowed(path))throw new Error('Unsupported directory.');
     const dir=path.slice(0,-1);
-    if(await this.blockingEntry(path)||(await this.app.vault.adapter.stat(dir))?.type!=='folder')return 'absent';
+    if(await this.blockingEntry(path)||(await this.stat(dir))?.type!=='folder')return 'absent';
     const {files,folders}=await this.app.vault.adapter.list(dir);
     if(files.some(p=>this.isAllowed(p))||folders.some(p=>this.isAllowed(p)&&!retained(p+'/')))return 'visible';
     return files.length||folders.length?'excluded':'empty';
@@ -227,23 +257,23 @@ export class ObsidianVault implements VaultClient {
   async modificationTime(path:string):Promise<number|undefined> {
     if(!this.isAllowed(path)) throw new Error('Unsupported path.');
     if(await this.blockingEntry(path))return undefined;
-    const stat=await this.app.vault.adapter.stat(path);
+    const stat=await this.stat(path);
     return stat?.type==='file' ? Math.trunc(stat.mtime) : undefined;
   }
   async read(path:string):Promise<Content|null> {
     if(!this.isAllowed(path)) throw new Error('Unsupported path.');
     const diskPath=path.endsWith('/')?path.slice(0,-1):path;
     if(await this.blockingEntry(path))return null;
-    const stat=await this.app.vault.adapter.stat(diskPath);
+    const stat=await this.stat(diskPath);
     if(!stat)return null;
     // Records distinguish file and directory identities at the same OS path.
     // Replacing one type deletes the old identity; it does not delete the new one.
     if(path.endsWith('/')) return stat.type==='folder'?'directory':null;
     if(stat.type!=='file')return null;
     if(stat.size>MAX_FILE_BYTES)throw new Error('File exceeds 200 MiB.');
-    if(!markdown(path))return this.app.vault.adapter.readBinary(path);
+    if(!markdown(path))return this.readBinary(path);
     const file=this.app.vault.getAbstractFileByPath(path);
-    if(!file||file.path!==path)return this.app.vault.adapter.read(path);
+    if(!file||file.path!==path)return this.readText(path);
     if(file instanceof TFile) return this.app.vault.read(file);
     if(file) throw new Error('A folder occupies this note path.');
     return null;
@@ -252,11 +282,11 @@ export class ObsidianVault implements VaultClient {
     const parts=path.split('/');parts.pop();let current='';
     for(const part of parts) {
       current=current?current+'/'+part:part;
-      const existing=await this.app.vault.adapter.stat(current);
+      const existing=await this.stat(current);
       if(existing && existing.type!=='folder') throw new Error('A file occupies a required folder path.');
       if(!existing) {
         try {await this.app.vault.adapter.mkdir(current);}
-        catch(error) {if((await this.app.vault.adapter.stat(current))?.type!=='folder') throw error;}
+        catch(error) {if((await this.stat(current))?.type!=='folder') throw error;}
       }
     }
   }
@@ -270,7 +300,7 @@ export class ObsidianVault implements VaultClient {
     try {
       if(markdown(path))await adapter.write(staging,content as string);
       else await adapter.writeBinary(staging,typeof content==='string'?decodeBinary(content):content);
-      await adapter.copy(staging,path);
+      await this.copy(staging,path);
     } finally {if(await adapter.exists(staging))await adapter.remove(staging);}
   }
   async recoverIncoming(path:string,expected:string|null,preserve:(content:Content)=>Promise<void>):Promise<void> {
@@ -278,13 +308,13 @@ export class ObsidianVault implements VaultClient {
     if(path.endsWith('/') || markdown(path))return;
     const adapter=this.app.vault.adapter,backup=this.recoveryPath(path);
     if(!await adapter.exists(backup))return;
-    const content=await adapter.readBinary(backup);
+    const content=await this.readBinary(backup);
     // A write just before the rename is now in the recovery file. Preserve it
     // before clearing that file, even if the remote version is already installed.
     const aliased=await this.aliasesLocalPath(path);
     if(aliased||await hashAsync(content)!==expected)await preserve(content);
     if(!aliased&&!await adapter.exists(path)) {
-      try {await adapter.copy(backup,path);}
+      try {await this.copy(backup,path);}
       catch(error) {if(!await adapter.exists(path))throw error;}
     }
     await adapter.remove(backup);
@@ -329,7 +359,7 @@ export class ObsidianVault implements VaultClient {
     if(path.endsWith('/') || !markdown(path) || indexed?.path!==path) {
       if(await hashAsync(await this.read(path))!==expected)return false;
       const target=path.endsWith('/')?path.slice(0,-1):path;
-      const stat=await this.app.vault.adapter.stat(target);
+      const stat=await this.stat(target);
       if(stat && (stat.type==='folder')!==path.endsWith('/')) {
         // A tombstone for the previous type must leave its replacement alone.
         return content===null;
@@ -356,7 +386,7 @@ export class ObsidianVault implements VaultClient {
         await adapter.rename(path,backup);
         // The rename captures the actual bytes, including edits since the check.
         // Leave them journaled for recovery on mismatch, failure or a crash.
-        if(await hashAsync(await adapter.readBinary(backup))!==expected)return false;
+        if(await hashAsync(await this.readBinary(backup))!==expected)return false;
         try {
           if(mtime===undefined)await this.createUnindexed(path,content);
           else await this.createTimestampedFile(path,content,mtime);

@@ -1,9 +1,10 @@
 import {StateStore, PersistenceFailure} from './local-state';
-import {SyncFailure, PendingTransferFailure, type EngineUI} from './types';
+import {SyncFailure, PendingTransferFailure, type TransferAttempt, type EngineUI} from './types';
 import {nextRetry} from './retry-delay';
 
 /** Body-free write-ahead markers. A process kill cannot run a catch/finally block. */
 export class TransferSafety {
+  private waits=new WeakMap<TransferAttempt,{since:number;delay:number;ended?:number}>();
   private current?:string;
   constructor(private store:StateStore, private ui:EngineUI,private backoff=false) {}
   async recover():Promise<void> {
@@ -30,6 +31,8 @@ export class TransferSafety {
   async retry():Promise<string[]> {
     const paths=Object.keys(this.store.state.transfers??{});
     for(const attempt of Object.values(this.store.state.transfers??{})) {
+      const wait=this.waits.get(attempt);
+      if(wait)wait.ended??=performance.now();
       attempt.paused=false;attempt.active=false;attempt.failures=0;attempt.recoveries=0;delete attempt.reason;
       delete attempt.retryAt;delete attempt.networkFailures;
     }
@@ -56,6 +59,15 @@ export class TransferSafety {
     if((transfers[path]?.retryAt??0)>Date.now())throw new SyncFailure('data','Attachment retry is waiting for backoff.');
     const attempt=transfers[path]??{direction,stage:'start',active:false,failures:0,paused:false};
     transfers[path]=attempt;attempt.direction=direction;attempt.active=true;
+    const wait=this.waits.get(attempt);
+    const retrying=!!wait || !!attempt.reason || !!attempt.recoveries;
+    if(wait) {
+      const gap=performance.now()-wait.since;
+      this.store.timing?.record('retryGap',gap);
+      this.store.timing?.record('backoffWait',Math.min(wait.delay,(wait.ended??performance.now())-wait.since));
+      this.waits.delete(attempt);
+    }
+    const start=performance.now();
     this.current=path;
     try {
       await this.stage(direction==='upload'?'local-read':'incoming-read',size??undefined);
@@ -65,6 +77,7 @@ export class TransferSafety {
       // Keep the durable active marker if persistence itself is broken.
       if(error instanceof PersistenceFailure)throw error;
       attempt.active=false;
+      let delay=0;
       const temporary=error instanceof SyncFailure&&error.kind==='temporary';
       const timedOut=error instanceof PendingTransferFailure;
       attempt.reason=timedOut?'native-request-pending':error instanceof SyncFailure?error.kind:'operation';
@@ -73,12 +86,13 @@ export class TransferSafety {
         // that slot is not a local failure and must not trigger a safety pause.
         if(this.backoff||timedOut) {
           const retry=nextRetry(attempt.networkFailures);
-          attempt.networkFailures=retry.failures;attempt.retryAt=retry.at;
+          delay=retry.delay;attempt.networkFailures=retry.failures;attempt.retryAt=retry.at;
         }
       } else if(!(error instanceof SyncFailure&&error.kind==='configuration')) {
         delete attempt.retryAt;delete attempt.networkFailures;
         attempt.paused=++attempt.failures>=2;
       }
+      this.waits.set(attempt,{since:performance.now(),delay});
       this.ui.log(`transfer failed stage=${attempt.stage} reason=${attempt.reason} attempts=${attempt.failures}`);
       await this.store.save();
       if(attempt.paused)this.notice();
@@ -87,6 +101,9 @@ export class TransferSafety {
       const failure=new SyncFailure('data','Attachment transfer failed. Pending work is retained.');
       failure.cause=error;
       throw failure;
-    } finally {this.current=undefined;}
+    } finally {
+      if(retrying)this.store.timing?.record('retryAttempt',performance.now()-start);
+      this.current=undefined;
+    }
   }
 }
