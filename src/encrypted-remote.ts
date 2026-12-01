@@ -148,7 +148,8 @@ export class EncryptedRemote implements Remote {
           if(ctx.stopped()) {await ctx.store.save();return {kind:'changed'};}
           if(op.next-checkpointNext>=4||performance.now()-checkpoint>=1000||op.next===op.metadata.chunks.length) {
             await ctx.store.save();
-            await ctx.cooperate(path);
+            await cooperativeYield(this.timing);
+            if(ctx.stopped())return {kind:'changed'};
             if(sourceStat) {
               const current=await ctx.vault.sourceStat!(path);
               if(!current||current.size!==sourceStat.size||current.mtime!==sourceStat.mtime) {
@@ -166,6 +167,7 @@ export class EncryptedRemote implements Remote {
         if(!op.prepared) {op.prepared=await sealManifest(this.crypto,op.metadata,op.salt);await ctx.store.save();}
       }
       bytes=undefined;this.release();await ctx.stage(path,'manifest-commit');
+      if(ctx.stopped())return {kind:'changed'};
       ctx.sending?.(path,deleted);
       try {return {kind:'accepted',doc:await this.logical(await this.wire.putManifest(op.prepared!,base?.rev)),digest};}
       catch(error) {
@@ -247,13 +249,7 @@ export class EncryptedRemote implements Remote {
       ctx.progress?.(doc.path,s.offset,m.size);
       if(s.next-checkpointNext>=4||performance.now()-checkpoint>=1000||s.next===m.chunks.length) {
         await ctx.store.save();
-        await ctx.cooperate(doc.path);
-        // The poll can durably replace this journal while we yield. Only its
-        // current owner may install bytes or acknowledge the path.
-        if(ctx.store.state.incoming[doc.path]?.doc._rev!==doc._rev) {
-          try {await stage.remove(s.id);}catch{ctx.log('superseded staging cleanup failed');}
-          return 'superseded';
-        }
+        await cooperativeYield(this.timing);
         checkpoint=performance.now();checkpointNext=s.next;
       }
     }
@@ -261,7 +257,18 @@ export class EncryptedRemote implements Remote {
     await ctx.stage(doc.path,'stage-verification',m.size);
     const stageId=s.id;
     const verified=await this.timed('verify',()=>stage.inspect(stageId));if(verified.size!==m.size||verified.raw!==m.hash)invalid();
-    s.complete=true;await ctx.store.save();await ctx.stage(doc.path,'local-write',m.size);
+    s.complete=true;await ctx.store.save();
+    if(ctx.stopped())throw new SyncFailure('temporary','Transfer suspended.');
+    if(m.chunks.length) {
+      // Check only this manifest, once, before installing. Leave the journal
+      // and feed cursor intact so normal replay can process a newer revision.
+      await ctx.stage(doc.path,'chunk-network',m.size);
+      const current=await this.getDocument(doc.path);
+      if(!current)throw new SyncFailure('data','The queued manifest is missing from the server.');
+      if(current._rev!==doc._rev)return 'superseded';
+    }
+    if(ctx.stopped())throw new SyncFailure('temporary','Transfer suspended.');
+    await ctx.stage(doc.path,'local-write',m.size);
     const conflicts:string[]=[];
     if(doc.path.endsWith('.md')) {
       const desired=await stage.readText(s.id),digest=await hashAsync(desired);

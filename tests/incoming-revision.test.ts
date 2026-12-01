@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {CHUNK_BYTES} from '../src/encrypted-protocol';
 import {device, fixture, settle} from './schema5-helpers';
 
-test('a newer revision observed while staging a conflict survives checkpoint and restart', async () => {
+test('a newer revision during staging is not installed or checkpointed until normal replay', async () => {
   const server = await fixture();
   const writer = await device(await server.remote());
   const reader = await device(await server.remote());
@@ -30,7 +30,7 @@ test('a newer revision observed while staging a conflict survives checkpoint and
       await publish(2);
       return upload(name, base);
     };
-    // Publish r3 before the r2 download yields to its cooperative poll.
+    // Publish r3 during r2 staging, after the ordinary feed poll.
     const stage = reader.host.vault.staging;
     const append = stage.append.bind(stage);
     stage.append = async (id, chunk) => {
@@ -38,11 +38,17 @@ test('a newer revision observed while staging a conflict survives checkpoint and
       await append(id, chunk);
       await publish(3);
     };
+    let polls=0;
+    const getChanges=reader.remote.getChanges.bind(reader.remote);
+    reader.remote.getChanges=async since=>{polls++;return getChanges(since);};
+    const checkpoint=reader.disk.lastSequence;
     await reader.engine.tick();
+    assert.equal(polls,1,'the transfer must not poll the changes feed');
     const latest = await writer.remote.getDocument(path);
     assert.ok(latest && latest._rev?.startsWith('3-'));
-    assert.equal(reader.disk.lastSequence, server.wire.seq);
-    assert.equal(reader.disk.incoming[path]?.doc._rev, latest._rev);
+    assert.equal(reader.disk.lastSequence,checkpoint);
+    assert.match(reader.disk.incoming[path]?.doc._rev??'',/^2-/);
+    assert.equal(reader.disk.incoming[path]?.staged?.complete,true);
     assert.deepEqual(new Uint8Array(await reader.host.vault.read(path) as ArrayBuffer), bytes(9));
 
     await reader.restart();

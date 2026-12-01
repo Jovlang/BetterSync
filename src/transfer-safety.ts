@@ -49,7 +49,6 @@ export class TransferSafety {
   async stageFor(path:string,stage:string,size?:number):Promise<void> {if(this.current===path)await this.stage(stage,size);}
   async run(path:string,direction:'upload'|'download',operation:()=>Promise<void>,size?:number|null):Promise<void> {
     // The engine is serial. A conflict can invoke incoming work within a push.
-    // Cooperative small-file work must not overwrite its parent transfer marker.
     if(this.current&&this.current!==path) {const parent=this.current;this.current=undefined;try{return await this.run(path,direction,operation,size);}finally{this.current=parent;}}
     if(this.current || path.endsWith('.md')&&(!this.backoff||(size??0)<=65536)&&!this.store.state.transfers?.[path] || path.endsWith('/'))return operation();
     const transfers=this.store.state.transfers??=Object.create(null);

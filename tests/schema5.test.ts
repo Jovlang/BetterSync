@@ -38,8 +38,7 @@ test('schema 5 independent AES-GCM decoding, bounded view, context substitution 
   const legacy=await oldConfiguration(await oldKey(oldCode()));await assert.rejects(()=>authenticateConfiguration(key,legacy));
 });
 
-// Large source uploads can publish the old tombstone cooperatively between
-// chunks. Exercise both orders for notes and the staged deletion for binaries.
+// Exercise both orders for notes and the staged deletion for binaries.
 for(const [createFirst,binary] of [[false,false],[true,false],[false,true]] as const) {
   test(`case-only rename converges on three clients (${createFirst?'create first':'delete first'}, ${binary?'chunked attachment':'note'})`,async()=>{
     const f=await fixture();
@@ -190,21 +189,21 @@ test('chunked transfers publish plaintext byte progress to local activity',async
   } finally {await a.close();await b.close();}
 });
 
-test('88 MiB uses real chunks and staged three-client recovery, lost acknowledgements, and small-file fairness',async()=>{
+test('88 MiB uses real chunks and staged three-client recovery, lost acknowledgements, and queued Markdown after transfer',async()=>{
   const f=await fixture(),a=await device(await f.remote()),b=await device(await f.remote()),c=await device(await f.remote());
   try {
     for(const d of [a,b,c])await d.engine.start();
     let bytes:Uint8Array<ArrayBuffer>|undefined=new Uint8Array(88*1024*1024);for(let i=0;i<bytes.length;i+=65536)bytes[i]=(i/65536)%251;
     const expected=createHash('sha256').update(bytes).digest('hex');await a.host.seed('video.mov',bytes);bytes=undefined;
-    let smallBeforeManifest=false;
+    const publications:string[]=[];
     f.wire.afterPut=async doc=>{
       if(doc._id.startsWith('c5:')&&f.wire.chunkPuts===2){await a.host.seed('during.md',new TextEncoder().encode('usable'));await a.engine.changed('during.md');}
-      if(doc._id===await f.key.documentId('during.md'))smallBeforeManifest=!f.wire.records.has(await f.key.documentId('video.mov'));
+      if(doc._id.startsWith('f5:'))publications.push(doc._id);
     };
     f.wire.loseChunk=true;await a.engine.changed('video.mov');await a.engine.tick();
     const version=a.disk.outgoing?.['video.mov']?.metadata.version;assert.ok(version);
     f.wire.loseManifest=true;await new Promise(r=>setTimeout(r,1100));await a.restart();await new Promise(r=>setTimeout(r,2100));await settle(a,b,c);
-    assert.ok(smallBeforeManifest);assert.equal(f.wire.chunkPuts,352);assert.equal(f.wire.manifestPuts,2);
+    assert.deepEqual(publications,[await f.key.documentId('video.mov'),await f.key.documentId('during.md')]);assert.equal(f.wire.chunkPuts,352);assert.equal(f.wire.manifestPuts,2);
     for(const d of [a,b,c]) {
       assert.equal(createHash('sha256').update(await readFile(join(d.host.root,'video.mov'))).digest('hex'),expected);
       assert.equal(await readFile(join(d.host.root,'during.md'),'utf8'),'usable');

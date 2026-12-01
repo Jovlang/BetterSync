@@ -173,13 +173,6 @@ export class ObsidianVault implements VaultClient {
     const stat=await this.stat(path);
     return stat?.type==='file'?stat.size:null;
   }
-  // Scheduling hint only; never authorizes file operations.
-  inventoryFileSize(path:string):number|undefined {
-    const signature=this.inventory.get(path);
-    if(signature===undefined)return undefined;
-    const size=Number(signature.split(':')[1]);
-    return Number.isFinite(size)?size:undefined;
-  }
   isAllowed(path:string):boolean {
     const config=(this.app.vault.configDir??'.obsidian').normalize('NFC').toLowerCase().replace(/\/$/,'');
     const target=path.normalize('NFC').toLowerCase().replace(/\/$/,'');

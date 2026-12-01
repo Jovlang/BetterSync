@@ -49,7 +49,7 @@ export interface TransferContext {
   stage(path:string,stage:string,size?:number):Promise<void>;
   progress?(path:string,done:number,total:number):void;
   sending?(path:string,deleted:boolean):void;
-  cooperate(path:string):Promise<void>;stopped():boolean;
+  stopped():boolean;
   log(event:string):void;
 }
 export interface FileInspection {size:number;raw:string;digest:string}
@@ -70,7 +70,6 @@ export interface VaultClient {
   aliasesLocalPath?(path:string):Promise<boolean>;
   sourceStat?(path:string):Promise<{size:number;mtime:number}|null>;
   fileSize?(path: string): Promise<number | null>;
-  inventoryFileSize?(path:string):number|undefined;
   /** Recover an interrupted binary replacement before inspecting local contents. */
   recoverIncoming?(path:string, expectedHash:string|null, preserve:(content:Content)=>Promise<void>):Promise<void>;
   listFiles(): string[] | Promise<string[]>;

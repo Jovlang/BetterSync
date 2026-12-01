@@ -1,4 +1,4 @@
-import {TransferSample,cooperativeYield} from './transfer-timings';
+import {TransferSample} from './transfer-timings';
 import {decodeBinary, rawHash, documentId, hashAsync, validateContent} from './paths';
 import {preserveConflict} from './conflict-handler';
 import {validateDocument} from './couch-client';
@@ -21,9 +21,6 @@ export class SyncEngine {
   private nextStageSweep=0;
   private cycleRetry?:ReturnType<typeof nextRetry>;
   private hadConflict = false;
-  private cooperating=false;
-  private mayPoll=false;
-  private lastCooperativePoll=0;
   constructor(private vault:VaultClient, private remote:Remote, private store:StateStore, private ui:EngineUI) {
     vault.timing=store.timing=remote.timing;
     this.transfers=new TransferSafety(store,ui,!!remote.uploadLocal);
@@ -35,7 +32,7 @@ export class SyncEngine {
         if(sample){sample.firstOffset??=done;sample.lastOffset=done;}
         ui.activity?.({type:'progress',path,done,total});
       },
-      cooperate:path=>remote.timing?remote.timing.timed('cooperate',()=>this.cooperate(path)):this.cooperate(path),stopped:()=>this.stopped,log:event=>ui.log(event)});
+      stopped:()=>this.stopped,log:event=>ui.log(event)});
     if(remote.stateBinding && store.state.binding!==remote.stateBinding)
       throw new SyncFailure('configuration','Sync progress belongs to a different vault, key or database.');
   }
@@ -54,13 +51,6 @@ export class SyncEngine {
       const result=await operation();
       outcome=result===true?'completed':'pending';
       show=result===true||sample?.firstOffset!==undefined;
-      const queued=parent?.queuedNotes.get(direction+' '+path);
-      if(parent&&result===true&&queued!==undefined){
-        const name=direction==='upload'?'noteEditToCommit':'noteObservedToApply';
-        const total=parent.totals[name]??={calls:0,ms:0};
-        total.calls++;total.ms+=performance.now()-queued;
-        parent.queuedNotes.delete(direction+' '+path);
-      }
       this.ui.activity?.({type:'end',path,direction,completed:result===true,pending:result===undefined});
     } catch(error) {
       const attempt=this.store.state.transfers?.[path];
@@ -136,8 +126,7 @@ export class SyncEngine {
   async changed(path:string):Promise<void> {
     if (!this.ownsPath(path) || this.stopped) return;
     const sample=this.remote.timing?.active;
-    if(sample&&path.endsWith('.md')&&!sample.queuedNotes.has('upload '+path))
-      sample.queuedNotes.set('upload '+path,performance.now());
+    if(path.endsWith('.md'))sample?.queuedNotes.add(path);
     // Events enqueue work without concurrent whole-file reads.
     this.dirty.add(path);
   }
@@ -153,7 +142,6 @@ export class SyncEngine {
     return this.running;
   }
   private async cycle():Promise<void> {
-    this.mayPoll=false;
     this.ui.status('Syncing…');
     try {
       const state=this.store.state;
@@ -225,7 +213,6 @@ export class SyncEngine {
       // Drain the remote backlog before authorizing writes, including foreign-protocol checks.
       this.showRejected();
       if(!caughtUp) {this.ui.status(failed?'Sync error':'Syncing…');return;}
-      this.mayPoll=true;
       for(const path of [...this.dirty]) {
         if(this.stopped) return;
         if(this.store.state.incoming[path]||this.vault.inventoryUnavailable?.(path)) continue;
@@ -251,56 +238,6 @@ export class SyncEngine {
       this.ui.activity?.({type:'issue',scope:'cycle',failure:activityFailure(error)});
       this.ui.log('sync attempt failed');
     }
-  }
-  /** A bounded work opportunity within the same serial cycle, never a second loop. */
-  private async cooperate(exclude:string):Promise<void> {
-    await cooperativeYield(this.remote.timing);
-    if(this.stopped||this.cooperating||!this.vault.fileSize)return;
-    this.cooperating=true;
-    try {
-      if(this.mayPoll&&Date.now()-this.lastCooperativePoll>=3000) {
-        this.lastCooperativePoll=Date.now();
-        const page=await this.remote.getChanges(this.store.state.lastSequence);
-        for(const row of page.results) {
-          if(!this.ownsRecord(row.id))continue;
-          try {
-            if(row.deleted)throw new SyncFailure('data','Unsupported deletion.');
-            const doc=this.remote.validateIncoming?await this.remote.validateIncoming(row.doc):validateDocument(row.doc);
-            if(this.store.state.rejected)delete this.store.state.rejected[row.id];
-            if(this.store.state.files[doc.path]?.rev!==doc._rev&&this.store.state.incoming[doc.path]?.doc._rev!==doc._rev) {
-              this.store.state.incoming[doc.path]={doc,expected:this.store.state.files[doc.path]?.hash??null};
-              if(doc.path.endsWith('.md')&&(doc.size??0)<=65536)
-                this.remote.timing?.active?.queuedNotes.set('download '+doc.path,performance.now());
-            }
-          } catch(error) {
-            if(error instanceof PersistenceFailure||error instanceof SyncFailure&&error.kind==='configuration')throw error;
-            (this.store.state.rejected??=Object.create(null))[row.id]={id:row.id,rejected:'invalid-record'};
-          }
-        }
-        if(page.results.length||this.store.state.lastSequence!==page.last_seq) {
-          this.store.state.lastSequence=page.last_seq;
-          await this.store.save();
-        }
-      }
-      for(const [path,op] of Object.entries(this.store.state.incoming)) {
-        if(path===exclude||this.vault.inventoryUnavailable?.(path)||(op.doc.size??0)>65536)continue;
-        if((this.vault.inventoryFileSize?.(path)??0)>65536)continue;
-        try {
-          if((await this.vault.fileSize(path)??0)<=65536)await this.finishIncoming(path);
-        } catch(error){if(error instanceof PersistenceFailure||error instanceof SyncFailure&&error.kind==='configuration')throw error;}
-      }
-      for(const path of [...this.dirty]) {
-        if(path===exclude||this.vault.inventoryUnavailable?.(path)||this.store.state.incoming[path])continue;
-        if((this.vault.inventoryFileSize?.(path)??0)>65536)continue;
-        try {
-          if((await this.vault.fileSize(path)??0)>65536)continue;
-          const id=this.remote.identity?await this.remote.identity(path):documentId(path);
-          if(Object.hasOwn(this.store.state.rejected??{},id))continue;
-          this.dirty.delete(path);
-          await this.push(path);
-        } catch(error){this.dirty.add(path);if(error instanceof PersistenceFailure||error instanceof SyncFailure&&error.kind==='configuration')throw error;}
-      }
-    } finally {this.cooperating=false;}
   }
   private async initialize():Promise<boolean> {
     await this.remote.testConnection();
@@ -368,9 +305,6 @@ export class SyncEngine {
     }
     if(state.incoming[doc.path]?.doc._rev!==doc._rev)state.incoming[doc.path]={doc,expected:base?.hash ?? null};
     await this.store.save();
-    // A small local edit can discover a large remote conflict. Retain its
-    // manifest, but do not nest another large read under the current source.
-    if(this.cooperating&&((doc.size??0)>65536||(await this.vault.fileSize?.(doc.path)??0)>65536))return;
     await this.finishIncoming(doc.path);
   }
   private async finishIncoming(path:string,replay=false):Promise<void> {

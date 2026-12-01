@@ -38,7 +38,7 @@ Binary installation inspects files sequentially, captures an existing target int
 
 Markdown retains Vault.process and unsaved-editor protections. Large Markdown uses the chunked wire/stage but ultimately needs text/editor strings; that allocation budget differs from binary buffers. Conflict copies remain ordinary synced files.
 
-A cooperative poll can observe a newer manifest for the path currently being staged. After yielding, the downloader checks that it still owns the journaled revision before installation. A superseded download discards its stage and leaves the newer manifest queued. Accepting an installed revision clears only that revision’s journal entry.
+Chunk checkpoints yield to the event loop without polling the feed or syncing other files. After verification and before installing a chunked download, fetch only its current authenticated manifest. If it has changed, retain the journal and stage for normal replay, without installing stale bytes or acknowledging the newer revision. Unowned stages are reclaimed by the normal sweep. This check is not atomic with local installation; a revision published after it is handled by the next feed poll.
 
 Existing schema-5 installations replay the changes feed once from the beginning when upgrading from the original checkpoint format. The local baseline, unfinished transfers and conflict handling stay in place. The replay resumes from its saved cursor after an interruption. Current manifests that match the saved baseline require no content download.
 

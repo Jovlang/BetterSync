@@ -1,5 +1,5 @@
 // Session totals also feed the synthetic benchmarks. The engine scopes the same
-// measurements to one activity attempt, suspending its scope during nested work.
+// measurements to one activity attempt, suspending its scope during conflict handling.
 type Totals = Record<string,{calls:number;ms:number}>;
 export class TransferSample {
   totals:Totals={};
@@ -11,7 +11,7 @@ export class TransferSample {
   start=performance.now();
   firstOffset?:number;
   lastOffset?:number;
-  queuedNotes=new Map<string,number>();
+  queuedNotes=new Set<string>();
 }
 export class TransferTimings {
   readonly totals:Totals={};
