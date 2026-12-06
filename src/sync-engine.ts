@@ -433,7 +433,12 @@ export class SyncEngine {
       if(applied) {
         for(const copy of applied.conflicts)this.dirty.add(copy);
         if(applied.conflicts.length){this.hadConflict=true;this.ui.notice('Sync conflict. Both versions were kept.');}
-        await this.accept(doc,applied.digest);
+        try {await this.accept(doc,applied.digest);}
+        finally {
+          // Catch local changes across the checkpoint without reading the
+          // matching (potentially large) file a second time.
+          if(applied.recheckLocal&&!await applied.recheckLocal().catch(()=>false))this.dirty.add(path);
+        }
         try {await this.remote.finishLocal?.(doc);}catch{this.ui.log('completed staging cleanup deferred');}
         return;
       }

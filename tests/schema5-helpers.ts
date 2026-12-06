@@ -12,7 +12,7 @@ export const connection={url:'https://schema5.invalid',database:'synthetic',user
 type Doc={_id:string;_rev?:string;[key:string]:unknown};
 export class Schema5Wire {
   records=new Map<string,Doc>();versions=new Map<string,Doc>();history=new Map<string,{id:string;seq:number;changes:{rev:string}[]}>();seq=0;
-  offline=false;loseChunk=false;loseManifest=false;deny='';maxBody=0;chunkPuts=0;manifestPuts=0;feedChunkBodies=0;
+  offline=false;loseChunk=false;loseManifest=false;deny='';maxBody=0;chunkPuts=0;chunkGets=0;manifestPuts=0;feedChunkBodies=0;
   beforePut?:(doc:Doc)=>Promise<void>;afterPut?:(doc:Doc)=>Promise<void>;
   http:Http=async(url,method,headers,body)=>{
     if(this.offline)throw new Error('offline');const u=new URL(url),id=decodeURIComponent(u.pathname.split('/').at(-1)!);
@@ -20,6 +20,7 @@ export class Schema5Wire {
     const value=body?JSON.parse(body as string):undefined;
     this.maxBody=Math.max(this.maxBody,typeof body==='string'?Buffer.byteLength(body):0);
     if(id==='_all_docs') {
+      this.chunkGets+=value.keys.filter((id:string)=>id.startsWith('c5:')).length;
       return {status:200,json:{rows:value.keys.map((key:string)=>{const doc=this.records.get(key);return doc?{id:key,key,value:{rev:doc._rev},doc}: {key,error:'not_found'};})}};
     }
     if(id==='_bulk_get')return {status:200,json:{results:value.docs.map((d:{id:string;rev:string})=>({id:d.id,docs:[this.versions.has(d.id+'@'+d.rev)?{ok:this.versions.get(d.id+'@'+d.rev)}:{error:'not_found'}]}))}};

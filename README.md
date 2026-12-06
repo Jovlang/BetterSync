@@ -2,12 +2,12 @@
 
 Small Obsidian plugin for synchronizing vault files and directories through one self-hosted CouchDB database. Designed for desktop, laptop and phone, with no master client and no device registry.
 
-**Status: 0.5.21 schema-5 prerelease; full device acceptance remains open.** Mass deletion protection pauses the propagation of unexpected bulk deletions until reviewed. Existing 0.5.x installations keep their database; older schema-4 installations still require a fresh test vault and database. See [release notes](docs/RELEASE-0.5.21.md) and [remaining device checks](docs/CHUNKED-TRANSFER-VERIFICATION.md).
+**Status: 0.5.22 schema-5 prerelease; full device acceptance remains open.** Chunked revisions can reuse verified local bytes instead of downloading them again. Existing 0.5.x installations keep their database; older schema-4 installations still require a fresh test vault and database. See [release notes](docs/RELEASE-0.5.22.md) and [remaining device checks](docs/CHUNKED-TRANSFER-VERIFICATION.md).
 
 ## Install the test build
 
 1. Use a disposable test vault and a dedicated, empty CouchDB database.
-2. Install `Jovlang/BetterSync` via BRAT using the `0.5.21` prerelease tag, or copy the release's `main.js` and `manifest.json` into `<vault>/.obsidian/plugins/bettersync/` on each device and reload Obsidian. Enable BetterSync under Community plugins.
+2. Install `Jovlang/BetterSync` via BRAT using the `0.5.22` prerelease tag, or copy the release's `main.js` and `manifest.json` into `<vault>/.obsidian/plugins/bettersync/` on each device and reload Obsidian. Enable BetterSync under Community plugins.
 3. Use Obsidian 1.12.3 or later (public binary append support is required). Enter the HTTPS server URL, database, username and password. Test the connection, select **Set up encryption**, save the recovery code outside the vault, then enable Sync. On other devices, enter the same recovery code.
 4. On the device containing your notes, confirm **Upload**. Start the other devices with empty vaults and confirm **Download**.
 5. Run [the three-device acceptance checklist](docs/ACCEPTANCE.md).
@@ -46,7 +46,7 @@ If `data.json` is unreadable or invalid, or is missing while either local progre
 
 ## Server requirements
 
-Use a dedicated CouchDB 3.x database exposed through valid HTTPS, with a database user permitted to read and write notes. Schema 5 stores files up to 64 KiB inline and larger files in independently encrypted 256 KiB chunks, publishing their encrypted manifest last. Filenames, paths, modification times, hashes, exact plaintext sizes and ordered chunk associations are encrypted. Normal chunk JSON requests are below 384 KiB; there is no whole-file multipart request. Downloads append to a private local stage and verify size/hash before recoverable installation. The 200 MiB protocol limit remains; it is not demonstrated iPhone capacity. See [the protocol](docs/PROTOCOL.md). Create the database outside this plugin; BetterSync does not create databases, configure CouchDB, or change permissions. The URL can include a reverse-proxy subpath.
+Use a dedicated CouchDB 3.x database exposed through valid HTTPS, with a database user permitted to read and write notes. Schema 5 stores files up to 64 KiB inline and larger files in independently encrypted 256 KiB chunks, publishing their encrypted manifest last. Filenames, paths, modification times, hashes, exact plaintext sizes and ordered chunk associations are encrypted. Normal chunk JSON requests are below 384 KiB; there is no whole-file multipart request. Downloads append to a private local stage and verify size/hash before recoverable installation. If a chunked revision matches a verified local file, BetterSync can advance its baseline without fetching chunks or rewriting the file. Inline data and interrupted stages still follow their normal verification and recovery paths. The 200 MiB protocol limit remains; it is not demonstrated iPhone capacity. See [the protocol](docs/PROTOCOL.md). Create the database outside this plugin; BetterSync does not create databases, configure CouchDB, or change permissions. The URL can include a reverse-proxy subpath.
 
 This preview retains old and abandoned remote chunks. There is no automatic garbage collection: pending/offline clients can still need them. Storage can therefore grow after edits/deletions. Do not manually delete chunk documents. Schema-4 databases and recovery codes are refused rather than migrated; keep the old installation intact while testing a fresh schema-5 vault/database.
 

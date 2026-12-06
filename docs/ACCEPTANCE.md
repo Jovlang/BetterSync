@@ -47,6 +47,7 @@ Repeat the conflict scenario with A, B and C each taking the offline role. Confi
 - [ ] Check that independently created case-only and Unicode-normalization filename collisions do not overwrite contents silently.
 - [ ] Rename and delete whole folders; descendant notes converge.
 - [ ] On a disposable vault with at least 10 synced files, remove a folder containing at least 90% of those files while one client is offline. Verify no outgoing tombstones after restart or a canceled review; unrelated updates must still sync. Restore the folder to clear the hold, then repeat and explicitly confirm the deletions. Verify only confirmed paths are removed from the other clients.
+- [ ] Publish a new revision for a large file with the same bytes on two devices. Verify the receiving client advances its accepted revision without requesting chunks or changing the file timestamp. Repeat with a concurrent local edit and confirm the normal conflict copy is preserved.
 - [ ] Attachments and Canvas synchronize; plugin settings and the active configuration folder remain local.
 - [ ] With automatic link updates on, add a file node in Canvas and a Markdown embed pointing to the same attachment. Replace the attachment at the same path on another client, then delete it and recreate it. On desktop and iPhone, verify both targets keep their original path (unresolved while deleted) and never point into `.trash/bettersync`.
 - [ ] Thousands of notes remain usable and startup/polling have acceptable cost on iPhone.

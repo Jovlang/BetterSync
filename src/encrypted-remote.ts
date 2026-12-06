@@ -203,11 +203,32 @@ export class EncryptedRemote implements Remote {
     for(let i=0;i<bytes.length;i+=CHUNK_BYTES) {this.timing.sync('prefixHash',()=>h.update(bytes.subarray(i,i+CHUNK_BYTES)));await cooperativeYield(this.timing);}
     if(bytesToHex(h.clone().digest())!==s.prefixHash)return null;return h;
   }
+  private async currentManifest(doc:FileDocument):Promise<FileDocument> {
+    await this.ctx().stage(doc.path,'chunk-network',doc.size);
+    const current=await this.getDocument(doc.path);
+    if(!current)throw new SyncFailure('data','The queued manifest is missing from the server.');
+    return current;
+  }
   async applyLocal(value:FileDocument,operation:Incoming):Promise<LocalApplyResult> {
     const doc=await this.validateIncoming(value),r=doc.manifest!,m=await decryptMetadata(this.crypto,r,this.wire.allowed);
     const binary=m.kind==='file'&&!doc.path.endsWith('.md');
     if(!m.chunks.length&&!binary)return undefined;
     const ctx=this.ctx(),stage=ctx.vault.staging;
+    if(m.chunks.length&&!operation.staged&&ctx.vault.matchLocalContent) {
+      // Inline bytes are already in the manifest and still require authentication.
+      // A pending stage must follow the normal resume/recovery path.
+      await ctx.stage(doc.path,'local-read',m.size);
+      const match=await ctx.vault.matchLocalContent(doc.path,m.size,m.hash!);
+      if(match) {
+        const current=await this.currentManifest(doc);
+        if(current._rev!==doc._rev)return 'superseded';
+        if(await match.stillCurrent()) {
+          if(ctx.stopped())throw new SyncFailure('temporary','Transfer suspended.');
+          // Existing equal-content installs also leave the local mtime untouched.
+          return {digest:match.digest,conflicts:[],recheckLocal:match.stillCurrent};
+        }
+      }
+    }
     if(!stage)throw new SyncFailure('configuration','Safe attachment staging is unavailable. Update Obsidian to 1.12.3 or later.');
     if(m.deleted) {
       await ctx.stage(doc.path,'local-write');
@@ -263,9 +284,7 @@ export class EncryptedRemote implements Remote {
     if(m.chunks.length) {
       // Check only this manifest, once, before installing. Leave the journal
       // and feed cursor intact so normal replay can process a newer revision.
-      await ctx.stage(doc.path,'chunk-network',m.size);
-      const current=await this.getDocument(doc.path);
-      if(!current)throw new SyncFailure('data','The queued manifest is missing from the server.');
+      const current=await this.currentManifest(doc);
       if(current._rev!==doc._rev)return 'superseded';
     }
     if(ctx.stopped())throw new SyncFailure('temporary','Transfer suspended.');

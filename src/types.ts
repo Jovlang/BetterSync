@@ -20,7 +20,12 @@ export interface LocalSyncState {
   outgoing?:Record<string,import('./encrypted-protocol').Outgoing>;
 }
 export interface RemoteChanges { results: {seq: Sequence; id: string; doc?: unknown; deleted?: boolean}[]; last_seq: Sequence; pending?: number; sourceRows?: number }
-export type LocalApplyResult = {digest:string|null;conflicts:string[]} | 'superseded' | undefined;
+export type LocalApplyResult = {digest:string|null;conflicts:string[];recheckLocal?:()=>Promise<boolean>} | 'superseded' | undefined;
+export interface LocalContentMatch {
+  /** Local baseline digest, which is not the wire digest for binary files. */
+  digest:string;
+  stillCurrent():Promise<boolean>;
+}
 export interface Remote {
   timing?:import('./transfer-timings').TransferTimings;
   bindTransfer?(context:TransferContext):void;
@@ -72,6 +77,8 @@ export interface VaultClient {
   aliasesLocalPath?(path:string):Promise<boolean>;
   sourceStat?(path:string):Promise<{size:number;mtime:number}|null>;
   fileSize?(path: string): Promise<number | null>;
+  /** Verify existing bytes against an authenticated manifest without writing the file. */
+  matchLocalContent?(path:string,size:number,raw:string):Promise<LocalContentMatch|undefined>;
   /** Recover an interrupted binary replacement before inspecting local contents. */
   recoverIncoming?(path:string, expectedHash:string|null, preserve:(content:Content)=>Promise<void>):Promise<void>;
   listFiles(): string[] | Promise<string[]>;

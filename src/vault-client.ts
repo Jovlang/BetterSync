@@ -1,7 +1,7 @@
 import type {TransferTimings} from './transfer-timings';
 import {FileSystemAdapter, TFile, MarkdownView, Platform, type App} from 'obsidian';
 import {hash, hashAsync, rawHashAsync, markdown, syncPath, MAX_FILE_BYTES, decodeBinary, validateContent} from './paths';
-import type {VaultClient, Content, BinaryStaging, FileInspection} from './types';
+import type {VaultClient, Content, BinaryStaging, FileInspection, LocalContentMatch} from './types';
 // Obsidian's desktop and Capacitor adapters both use this queue and reconcile
 // method for trashLocal. Unlike rename(), that means a removal is not a rename
 // of an indexed vault file. There is no public trash API with a fixed destination.
@@ -184,6 +184,36 @@ export class ObsidianVault implements VaultClient {
     if(await this.blockingEntry(path))return null;
     const stat=await this.stat(path);
     return stat?.type==='file'?stat.size:null;
+  }
+  async matchLocalContent(path:string,size:number,raw:string):Promise<LocalContentMatch|undefined> {
+    if(!this.isAllowed(path)||path.endsWith('/')||size>MAX_FILE_BYTES)return;
+    const text=markdown(path);
+    const inspect=async()=>{
+      if(await this.blockingEntry(path))return;
+      // A previous interrupted replacement can own edits even if the live file matches.
+      if(!text&&await this.app.vault.adapter.exists(this.recoveryPath(path)))return;
+      const stat=await this.stat(path);
+      return stat?.type==='file'&&stat.size===size?stat:undefined;
+    };
+    const before=await inspect();
+    if(!before)return;
+    const {mtime,ctime}=before;
+    const stillCurrent=async()=>{
+      const now=await inspect();
+      return !!now&&now.mtime===mtime&&now.ctime===ctime;
+    };
+    // Compare actual disk bytes. Decoding and re-encoding Markdown first can
+    // hide malformed UTF-8, which is not a match for the authenticated bytes.
+    const bytes=await this.readBinary(path);
+    if(bytes.byteLength!==size||await rawHashAsync(bytes,this.timing)!==raw)return;
+    if(text) {
+      let disk:string;
+      try {disk=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);}
+      catch {return;}
+      if(this.hasPendingEditorChanges(path,disk))return;
+    }
+    const digest=text?raw:(await hashAsync(bytes,this.timing))!;
+    if(await stillCurrent())return {digest,stillCurrent};
   }
   isAllowed(path:string):boolean {
     const config=(this.app.vault.configDir??'.obsidian').normalize('NFC').toLowerCase().replace(/\/$/,'');
