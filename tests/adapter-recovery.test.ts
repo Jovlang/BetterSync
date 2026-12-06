@@ -48,6 +48,14 @@ class Filesystem {
     this.entries.set(path,value.slice(0));this.revision++;
     this.afterCopy?.('',path);
   }
+  events:{kind:string;path:string;to?:string}[]=[];
+  links=new Map<string,string>();
+  move(from:string,to:string){
+    const before=this.beforeRename;this.beforeRename=undefined;before?.();
+    this.parent(to);if(this.entries.has(to))throw new Error('Exists');
+    this.entries.set(to,this.bytes(from));this.entries.delete(from);this.revision++;
+    const after=this.afterRename;this.afterRename=undefined;after?.();
+  }
   adapter={
     stat:async(path:string)=>{this.check();return this.entries.has(path)?{type:this.entries.get(path)===null?'folder':'file',size:this.entries.get(path)?.byteLength??0,mtime:this.revision}:null;},
     exists:async(path:string)=>{this.check();return this.entries.has(path);},
@@ -62,6 +70,11 @@ class Filesystem {
     readBinary:async(path:string)=>this.bytes(path).slice(0),
     read:async(path:string)=>new TextDecoder().decode(this.bytes(path)),
     writeBinary:async(path:string,value:ArrayBuffer)=>{this.parent(path);this.entries.set(path,value.slice(0));this.revision++;},
+    appendBinary:async(path:string,data:ArrayBuffer)=>{
+      const current=new Uint8Array(this.bytes(path)),next=new Uint8Array(current.length+data.byteLength);
+      next.set(current);next.set(new Uint8Array(data),current.length);
+      this.entries.set(path,next.buffer);this.revision++;
+    },
     write:async(path:string,value:string)=>{this.parent(path);this.entries.set(path,new TextEncoder().encode(value).buffer);this.revision++;},
     process:async(path:string,update:(value:string)=>string)=>{
       const hook=this.beforeProcess;this.beforeProcess=undefined;hook?.();
@@ -75,17 +88,24 @@ class Filesystem {
       this.afterCopy?.(from,to);
     },
     rename:async(from:string,to:string)=>{
-      const before=this.beforeRename;this.beforeRename=undefined;before?.();
-      this.parent(to);if(this.entries.has(to))throw new Error('Exists');
-      this.entries.set(to,this.bytes(from));this.entries.delete(from);this.revision++;
-      const after=this.afterRename;this.afterRename=undefined;after?.();
+      this.move(from,to);
+      this.events.push({kind:'rename',path:from,to});
+      for(const [key,target] of this.links)if(target===from)this.links.set(key,to);
     },
+    fs:{rename:async(from:string,to:string)=>this.move(from,to)},
+    queue:async(fn:()=>Promise<void>)=>fn(),
+    getFullPath:(path:string)=>path,
+    _exists:async(path:string)=>this.entries.has(path),
+    reconcileInternalFile:async(path:string)=>{this.events.push({kind:'remove',path});},
     remove:async(path:string)=>{this.entries.delete(path);this.revision++;},
     rmdir:async(path:string)=>{
       if([...this.entries.keys()].some(p=>p.startsWith(path+'/')))throw new Error('Not empty');
       this.entries.delete(path);this.revision++;
     },
-    trashLocal:async(path:string)=>{this.entries.delete(path);this.revision++;}
+    trashLocal:async(path:string)=>{
+      this.entries.delete(path);this.revision++;
+      if(!path.startsWith('.trash/'))this.events.push({kind:'remove',path});
+    }
   };
 }
 class Client {
@@ -183,4 +203,49 @@ test('new binary creation refuses a concurrent local file',async()=>{
     const copies=(await d.vault.listFiles()).filter(p=>p.includes('.sync-conflict-'));
     assert.equal(copies.length,1);assert.equal(encodeBinary(await d.vault.read(copies[0]!) as ArrayBuffer),'CQ==');
   }
+});
+
+test('incoming attachment replacement and tombstone never retarget references to recovery',async()=>{
+  const {a,b,c}=await clients();
+  const path='Jovlang.base';
+  a.fs.edit(path,[1]);await settle(a,b,c);
+  for(const d of [b,c]) {
+    d.fs.links.set('Canvas node',path);
+    d.fs.links.set('Markdown embed',path);
+  }
+  a.fs.edit(path,[2]);await settle(a,b,c);
+  const replacement=await b.vault.read(path);
+  assert.equal(encodeBinary(replacement as ArrayBuffer),'Ag==');
+  a.fs.entries.delete(path);await settle(a,b,c);
+  for(const d of [b,c]) {
+    assert.equal(await d.vault.read(path),null);
+    assert.deepEqual([...d.fs.links.values()],[path,path]);
+    assert.deepEqual(d.fs.events,[{kind:'remove',path},{kind:'remove',path}]);
+  }
+});
+
+test('staged attachment operations also keep recovery moves out of the rename stream',async()=>{
+  const {b}=await clients();
+  const path='Jovlang.base',id='a'.repeat(43);
+  const original=Uint8Array.of(1).buffer,replacement=Uint8Array.of(2).buffer;
+  b.fs.edit(path,[1]);b.fs.links.set('Canvas node',path);
+  await b.vault.staging.reset(id);await b.vault.staging.append(id,replacement);
+  assert.deepEqual(await b.vault.staging.install(path,id,hash(original),hash(replacement)!,0,'test'),{matched:true,conflicts:[]});
+  assert.deepEqual(await b.vault.staging.deleteLocal(path,hash(replacement),'test'),[]);
+  assert.equal(await b.vault.read(path),null);
+  assert.equal(b.fs.links.get('Canvas node'),path);
+  assert.deepEqual(b.fs.events,[{kind:'remove',path},{kind:'remove',path}]);
+});
+
+test('an unsupported host leaves the original attachment and recovery state untouched',async()=>{
+  const {b}=await clients();
+  const path='Jovlang.base',id='a'.repeat(43);
+  const original=Uint8Array.of(1).buffer,replacement=Uint8Array.of(2).buffer;
+  b.fs.edit(path,[1]);
+  Reflect.deleteProperty(b.fs.adapter,'reconcileInternalFile');
+  await b.vault.staging.reset(id);await b.vault.staging.append(id,replacement);
+  await assert.rejects(b.vault.staging.install(path,id,hash(original),hash(replacement)!,0,'test'),/cannot safely capture/);
+  assert.equal(encodeBinary(await b.vault.read(path) as ArrayBuffer),'AQ==');
+  assert.equal(b.fs.entries.has('.trash/bettersync/'+hash(path)),false);
+  assert.deepEqual(b.fs.events,[]);
 });

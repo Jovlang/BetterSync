@@ -53,6 +53,11 @@ export async function diskHost(configDir='.obsidian',caseInsensitive=false) {
     trashLocal:async(p:string)=>{const dir=join(root,'.trash','synthetic-trash');await mkdir(dir,{recursive:true});await rename(await resolve(p),join(dir,Date.now()+'-'+Math.random().toString(16).slice(2)));},
     rmdir:async(p:string)=>rm(join(root,p),{recursive:true}),
     rename:async(from:string,to:string)=>rename(await resolve(from),await resolve(to)),
+    fs:{rename:async(from:string,to:string)=>rename(await resolve(from),await resolve(to))},
+    queue:async(fn:()=>Promise<void>)=>fn(),
+    getFullPath:(p:string)=>p,
+    _exists:async(p:string)=>!!await adapter.stat(p),
+    reconcileInternalFile:async(_p:string)=>{},
     process:async(p:string,update:(current:string)=>string)=>{const next=update(await adapter.read(p));await adapter.write(p,next);return next;}
   };
   const createFile=async(p:string,data:string|Uint8Array,options?:{mtime?:number})=>{

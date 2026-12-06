@@ -2,6 +2,18 @@ import type {TransferTimings} from './transfer-timings';
 import {FileSystemAdapter, TFile, MarkdownView, Platform, type App} from 'obsidian';
 import {hash, hashAsync, rawHashAsync, markdown, syncPath, MAX_FILE_BYTES, decodeBinary, validateContent} from './paths';
 import type {VaultClient, Content, BinaryStaging, FileInspection} from './types';
+// Obsidian's desktop and Capacitor adapters both use this queue and reconcile
+// method for trashLocal. Unlike rename(), that means a removal is not a rename
+// of an indexed vault file. There is no public trash API with a fixed destination.
+type RecoveryAdapter = {
+  queue?: (operation:()=>Promise<void>)=>Promise<void>;
+  getFullPath?: (path:string)=>string;
+  _exists?: (path:string,sensitive?:boolean)=>Promise<boolean>;
+  reconcileInternalFile?: (path:string)=>Promise<void>;
+  fsPromises?: {rename?: (from:string,to:string)=>Promise<void>};
+  fs?: {rename?: (from:string,to:string)=>Promise<void>};
+};
+
 export class ObsidianVault implements VaultClient {
   timing?:TransferTimings;
   private timed<T>(name:string,operation:()=>Promise<T>) {
@@ -128,7 +140,7 @@ export class ObsidianVault implements VaultClient {
     if(stat&&stat.type!=='file')throw new Error('A folder occupies the destination.');
     if(stat&&(await this.installedDigest(path))===digest)return {matched:true,conflicts};
     if(stat) {
-      await a.rename(path,backup);
+      await this.captureForRecovery(path,backup);
       const captured=await this.installedDigest(backup);
       if(captured!==expected)conflicts.push(await this.preserveDisk(path,backup,captured,client));
     }
@@ -153,7 +165,7 @@ export class ObsidianVault implements VaultClient {
     const stat=await this.stat(path);
     // A file tombstone must not remove a replacement directory.
     if(!stat||stat.type!=='file')return conflicts;
-    await a.rename(path,backup);
+    await this.captureForRecovery(path,backup);
     const captured=await this.installedDigest(backup);
     if(captured!==expected)conflicts.push(await this.preserveDisk(path,backup,captured,client));
     await a.trashLocal(backup);
@@ -291,6 +303,22 @@ export class ObsidianVault implements VaultClient {
     }
   }
   private recoveryPath(path:string):string {return '.trash/bettersync/'+hash(path);}
+  private async captureForRecovery(path:string,backup:string):Promise<void> {
+    const adapter=this.app.vault.adapter as RecoveryAdapter;
+    const native=Platform.isDesktopApp?adapter.fsPromises:adapter.fs;
+    const rename=native?.rename,queue=adapter.queue,fullPath=adapter.getFullPath;
+    const exists=adapter._exists,reconcile=adapter.reconcileInternalFile;
+    if(!rename||!queue||!fullPath||!exists||!reconcile)
+      throw new Error('This Obsidian adapter cannot safely capture a file without updating links.');
+    await queue.call(adapter,async()=>{
+      const source=fullPath.call(adapter,path),destination=fullPath.call(adapter,backup);
+      if(await exists.call(adapter,destination))throw new Error('Binary recovery destination is occupied.');
+      // Keep the same atomic capture and deterministic journal path. Reconcile
+      // the source only, as trashLocal does, instead of emitting a rename to .trash.
+      await rename.call(native,source,destination);
+      await reconcile.call(adapter,path);
+    });
+  }
   /** copy refuses an existing destination, unlike an asynchronous raw write. */
   private async createUnindexed(path:string,content:Content):Promise<void> {
     const adapter=this.app.vault.adapter;
@@ -383,7 +411,7 @@ export class ObsidianVault implements VaultClient {
         const backup=this.recoveryPath(path);
         await this.parents(backup);
         if(await adapter.exists(backup))throw new Error('Binary recovery must finish before replacement.');
-        await adapter.rename(path,backup);
+        await this.captureForRecovery(path,backup);
         // The rename captures the actual bytes, including edits since the check.
         // Leave them journaled for recovery on mismatch, failure or a crash.
         if(await hashAsync(await this.readBinary(backup))!==expected)return false;

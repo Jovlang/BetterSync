@@ -47,6 +47,7 @@ Repeat the conflict scenario with A, B and C each taking the offline role. Confi
 - [ ] Check that independently created case-only and Unicode-normalization filename collisions do not overwrite contents silently.
 - [ ] Rename and delete whole folders; descendant notes converge.
 - [ ] Attachments and Canvas synchronize; plugin settings and the active configuration folder remain local.
+- [ ] With automatic link updates on, add a file node in Canvas and a Markdown embed pointing to the same attachment. Replace the attachment at the same path on another client, then delete it and recreate it. On desktop and iPhone, verify both targets keep their original path (unresolved while deleted) and never point into `.trash/bettersync`.
 - [ ] Thousands of notes remain usable and startup/polling have acceptable cost on iPhone.
 - [ ] Do not ship as a completed MVP until the ten numbered rows and data-preservation checks pass.
 
