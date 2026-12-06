@@ -190,6 +190,7 @@ export class ObsidianVault implements VaultClient {
     const target=path.normalize('NFC').toLowerCase().replace(/\/$/,'');
     return syncPath(path) && target!==config && !target.startsWith(config+'/');
   }
+  inventoryHas(path:string):boolean {return this.inventory.has(path);}
   inventoryUnavailable(path:string):boolean {
     const name=path.replace(/\/$/,'');
     for(const failed of this.inventoryErrors)if(!failed||name===failed||name.startsWith(failed+'/'))return true;

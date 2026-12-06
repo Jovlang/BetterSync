@@ -46,6 +46,7 @@ Repeat the conflict scenario with A, B and C each taking the offline role. Confi
 - [ ] Rename `refile.md` to `Refile.md` and back on a case-insensitive device. Repeat with one device offline, then restart and rejoin. Verify exactly one note with the intended spelling and original contents on each device, no conflict copy for unchanged content, and no repeating uploads or downloads.
 - [ ] Check that independently created case-only and Unicode-normalization filename collisions do not overwrite contents silently.
 - [ ] Rename and delete whole folders; descendant notes converge.
+- [ ] On a disposable vault with at least 10 synced files, remove a folder containing at least 90% of those files while one client is offline. Verify no outgoing tombstones after restart or a canceled review; unrelated updates must still sync. Restore the folder to clear the hold, then repeat and explicitly confirm the deletions. Verify only confirmed paths are removed from the other clients.
 - [ ] Attachments and Canvas synchronize; plugin settings and the active configuration folder remain local.
 - [ ] With automatic link updates on, add a file node in Canvas and a Markdown embed pointing to the same attachment. Replace the attachment at the same path on another client, then delete it and recreate it. On desktop and iPhone, verify both targets keep their original path (unresolved while deleted) and never point into `.trash/bettersync`.
 - [ ] Thousands of notes remain usable and startup/polling have acceptable cost on iPhone.

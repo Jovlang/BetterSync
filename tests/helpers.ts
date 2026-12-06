@@ -46,12 +46,14 @@ export class MemoryVault implements VaultClient {
 export class Device {
   vault=new MemoryVault();engine!:SyncEngine;store!:StateStore;
   disk!:LocalSyncState;status:SyncStatus='Synced';notices:string[]=[];
+  reviewDeletions?:(count:number,signal:AbortSignal)=>Promise<boolean>;
   choice:'upload'|'download'|'cancel'|undefined; saveFailure=false;
   constructor(public remote:Remote){this.disk=freshState(remote.stateBinding??'test');this.reboot();}
   reboot(){
     this.store=new StateStore(structuredClone(this.disk),async s=>{if(this.saveFailure)throw new Error('Disk full');this.disk=structuredClone(s);});
     this.engine=new SyncEngine(this.vault,this.remote,this.store,{
-      status:s=>this.status=s,notice:m=>this.notices.push(m),log:()=>{},confirm:async d=>this.choice??d
+      status:s=>this.status=s,notice:m=>this.notices.push(m),log:()=>{},confirm:async d=>this.choice??d,
+      confirmDeletions:(count,signal)=>this.reviewDeletions?.(count,signal)??Promise.resolve(false)
     });this.vault.onChange=p=>this.engine.changed(p);
   }
   start(){return this.engine.start();}

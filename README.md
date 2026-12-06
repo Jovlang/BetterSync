@@ -2,12 +2,12 @@
 
 Small Obsidian plugin for synchronizing vault files and directories through one self-hosted CouchDB database. Designed for desktop, laptop and phone, with no master client and no device registry.
 
-**Status: 0.5.20 schema-5 prerelease; full device acceptance remains open.** Internal attachment recovery no longer retargets Canvas or Markdown references into the local trash. Existing 0.5.x installations keep their database; older schema-4 installations still require a fresh test vault and database. See [release notes](docs/RELEASE-0.5.20.md) and [remaining device checks](docs/CHUNKED-TRANSFER-VERIFICATION.md).
+**Status: 0.5.21 schema-5 prerelease; full device acceptance remains open.** Mass deletion protection pauses the propagation of unexpected bulk deletions until reviewed. Existing 0.5.x installations keep their database; older schema-4 installations still require a fresh test vault and database. See [release notes](docs/RELEASE-0.5.21.md) and [remaining device checks](docs/CHUNKED-TRANSFER-VERIFICATION.md).
 
 ## Install the test build
 
 1. Use a disposable test vault and a dedicated, empty CouchDB database.
-2. Install `Jovlang/BetterSync` via BRAT using the `0.5.20` prerelease tag, or copy the release's `main.js` and `manifest.json` into `<vault>/.obsidian/plugins/bettersync/` on each device and reload Obsidian. Enable BetterSync under Community plugins.
+2. Install `Jovlang/BetterSync` via BRAT using the `0.5.21` prerelease tag, or copy the release's `main.js` and `manifest.json` into `<vault>/.obsidian/plugins/bettersync/` on each device and reload Obsidian. Enable BetterSync under Community plugins.
 3. Use Obsidian 1.12.3 or later (public binary append support is required). Enter the HTTPS server URL, database, username and password. Test the connection, select **Set up encryption**, save the recovery code outside the vault, then enable Sync. On other devices, enter the same recovery code.
 4. On the device containing your notes, confirm **Upload**. Start the other devices with empty vaults and confirm **Download**.
 5. Run [the three-device acceptance checklist](docs/ACCEPTANCE.md).
@@ -31,6 +31,10 @@ The normal states are **Synced**, **Syncing…**, **Offline**, **Conflict** and 
 Open **Sync activity** from the status bar, BetterSync settings, or the command palette to see the files currently syncing, transfer progress when available, and unresolved failures with retry guidance. The latest 50 activity entries are kept in memory only on this device and cleared when the plugin reloads.
 
 An attachment interrupted during a risky read or local write, or repeatedly failing, pauses with **Sync error** while other files continue. A checkpointed network interruption gets one automatic startup recovery attempt; another interruption pauses it. Its local file remains untouched by the pause. Use **Retry** to attempt it again; reopening the app or restoring connectivity does not clear a safety pause. Network failures, including timeouts, retry automatically with bounded backoff. A native HTTP request that is still settling retains its slot; BetterSync does not start duplicate requests.
+
+### Mass deletion protection
+
+If a scan finds at least 90% of your previously synced local files missing (with at least 10 known files), BetterSync holds outgoing deletions. New and modified files can still upload, and incoming sync continues. The hold survives restart. Check that the vault storage is available, then use **Retry** in **Sync activity** to review the number of missing files and folders. **Keep paused** sends nothing; **Sync deletions** approves only the reviewed paths and revisions. Restoring all missing items releases the hold. An incomplete inventory never authorizes outgoing deletions.
 
 ### Local sync progress
 

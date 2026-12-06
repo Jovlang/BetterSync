@@ -44,6 +44,28 @@ export function confirmSetup(app:App,direction:'upload'|'download'):Promise<Setu
     new Confirm(app).open();
   });
 }
+export function confirmDeletions(app:App,count:number,signal:AbortSignal):Promise<boolean> {
+  if(signal.aborted)return Promise.resolve(false);
+  return new Promise(resolve=>{
+    class Confirm extends Modal {
+      private approved=false;
+      abort=()=>this.close();
+      onOpen():void {
+        this.contentEl.createEl('h2',{text:'Sync these deletions?'});
+        this.contentEl.createEl('p',{text:`BetterSync found ${count} missing files or folders. Sending these deletions removes them from other synced devices. If they disappeared unexpectedly, keep the deletions paused and check that this vault is available.`});
+        new Setting(this.contentEl)
+          .addButton(b=>b.setButtonText('Keep paused').onClick(()=>this.close()))
+          .addButton(b=>b.setButtonText('Sync deletions').setWarning().onClick(()=>{this.approved=true;this.close();}));
+        signal.addEventListener('abort',this.abort,{once:true});
+      }
+      onClose():void {
+        signal.removeEventListener('abort',this.abort);
+        this.contentEl.empty();resolve(this.approved&&!signal.aborted);
+      }
+    }
+    new Confirm(app).open();
+  });
+}
 export class BetterSyncSettings extends PluginSettingTab {
   private statusEl?:HTMLElement;
   constructor(app:App,private plugin:BetterSync) {super(app,plugin);}

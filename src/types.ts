@@ -13,6 +13,7 @@ export interface TransferAttempt {
 export interface LocalSyncState {
   version: 1; clientId: string; binding: string; initialized: boolean;
   setup?: 'upload' | 'download'; lastSequence: Sequence; feedCheckpointVersion?: 2;
+  deletionHold?: true;
   files: Record<string, Baseline>; incoming: Record<string, Incoming>;
   rejected?: Record<string, unknown>;
   transfers?: Record<string, TransferAttempt>;
@@ -49,6 +50,7 @@ export interface TransferContext {
   stage(path:string,stage:string,size?:number):Promise<void>;
   progress?(path:string,done:number,total:number):void;
   sending?(path:string,deleted:boolean):void;
+  allowDeletion?(path:string,revision:string|undefined):boolean;
   stopped():boolean;
   log(event:string):void;
 }
@@ -74,6 +76,8 @@ export interface VaultClient {
   recoverIncoming?(path:string, expectedHash:string|null, preserve:(content:Content)=>Promise<void>):Promise<void>;
   listFiles(): string[] | Promise<string[]>;
   scanChanges?(full?:boolean): Promise<string[]>;
+  /** Presence in the most recent inventory scan, without rereading contents. */
+  inventoryHas?(path:string):boolean;
   readonly inventoryErrors?: ReadonlySet<string>;
   inventoryUnavailable?(path:string):boolean;
   blockingEntry?(path:string):Promise<{path:string;caseOnly:boolean}|undefined>;
@@ -91,6 +95,7 @@ export interface EngineUI {
   status(status: SyncStatus): void;
   notice(message: string): void;
   confirm(direction: 'upload' | 'download'): Promise<SetupChoice>;
+  confirmDeletions?(count:number,signal:AbortSignal):Promise<boolean>;
   log(event: string, path?: string): void;
 }
 export class SyncFailure extends Error {

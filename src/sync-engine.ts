@@ -9,6 +9,11 @@ import {activityFailure, type ActivityDirection} from './sync-activity';
 import {nextRetry} from './retry-delay';
 import {PendingTransferFailure, SyncFailure, type FileDocument, type Remote, type VaultClient, type EngineUI, type Content} from './types';
 
+const MASS_DELETION_MIN_FILES=10;
+type DeletionBatch=ReadonlyMap<string,string>;
+const withinBatch=(candidate:DeletionBatch,approved:DeletionBatch)=>
+  [...candidate].every(([path,rev])=>approved.get(path)===rev);
+
 export class SyncEngine {
   private inventoryMs=0;
   private dirty = new Set<string>();
@@ -21,12 +26,17 @@ export class SyncEngine {
   private nextStageSweep=0;
   private cycleRetry?:ReturnType<typeof nextRetry>;
   private hadConflict = false;
+  private deletionBatch:DeletionBatch=new Map();
+  private approvedDeletions?:DeletionBatch;
+  private deletionReview?:DeletionBatch;
+  private deletionDialog?:AbortController;
   constructor(private vault:VaultClient, private remote:Remote, private store:StateStore, private ui:EngineUI) {
     vault.timing=store.timing=remote.timing;
     this.transfers=new TransferSafety(store,ui,!!remote.uploadLocal);
     remote.observeTransfer?.((stage,size)=>this.transfers.stage(stage,size));
     remote.bindTransfer?.({vault,store,stage:(path,stage,size)=>this.stageFor(path,stage,size),
       sending:(path,deleted)=>this.ui.activity?.({type:'send',path,deleted}),
+      allowDeletion:(path,rev)=>this.allowDeletion(path,rev),
       progress:(path,done,total)=>{
         const sample=remote.timing?.active;
         if(sample){sample.firstOffset??=done;sample.lastOffset=done;}
@@ -119,7 +129,8 @@ export class SyncEngine {
     if(changed)await this.store.save();
   }
   async stop():Promise<void> {
-    this.stopped=true;await this.running;
+    this.stopped=true;this.deletionDialog?.abort();this.approvedDeletions=undefined;await this.running;
+    this.ui.activity?.({type:'issue',scope:'deletions'});
     for(const path of this.pathWaits.keys())this.pathWait(path);
     this.remote.release?.();
   }
@@ -134,6 +145,70 @@ export class SyncEngine {
     await this.running;
     for(const path of await this.transfers.retry())if(this.ownsPath(path))this.dirty.add(path);
     this.blocked=false;this.cycleRetry=undefined;await this.tick();
+    const batch=this.deletionReview;
+    if(this.stopped||!batch?.size||this.deletionDialog||!this.ui.confirmDeletions)return;
+    const dialog=this.deletionDialog=new AbortController();
+    try {
+      if(!await this.ui.confirmDeletions(batch.size,dialog.signal)||this.stopped||dialog.signal.aborted)return;
+      await this.running;
+      if(this.stopped||dialog.signal.aborted||!this.store.state.deletionHold)return;
+      this.approvedDeletions=batch;
+      // Another scan must validate the exact path and baseline revision set.
+      await this.tick();
+    } finally {this.deletionDialog=undefined;}
+  }
+  private async scanDeletions():Promise<DeletionBatch> {
+    const state=this.store.state,missing=new Map<string,string>();
+    if(!state.initialized)return missing;
+    const fallback=this.vault.inventoryHas ? undefined : new Set(await this.vault.listFiles());
+    const present=(path:string)=>fallback ? fallback.has(path) : this.vault.inventoryHas!(path);
+    let knownFiles=0,missingFiles=0;
+    for(const [path,base] of Object.entries(state.files)) {
+      if(base.hash===null || !this.ownsPath(path))continue;
+      const file=!path.endsWith('/');
+      if(file)knownFiles++;
+      if(this.vault.inventoryUnavailable?.(path)||present(path))continue;
+      missing.set(path,base.rev);
+      if(file)missingFiles++;
+      this.dirty.add(path);
+    }
+    if(!state.deletionHold && knownFiles>=MASS_DELETION_MIN_FILES && missingFiles*10>=knownFiles*9) {
+      state.deletionHold=true;
+      await this.store.save();
+      this.showDeletionHold('Many known files are missing. Deletions are paused until reviewed.');
+    }
+    return missing;
+  }
+  private async prepareDeletions(missing:DeletionBatch):Promise<boolean> {
+    const state=this.store.state;
+    const current=new Map([...missing].filter(([path,rev])=>state.files[path]?.rev===rev));
+    this.deletionBatch=current;
+    // Do not export a deletion from a partial inventory, even in an approved batch.
+    if(this.vault.inventoryErrors?.size) {
+      this.approvedDeletions=undefined;
+      this.showDeletionHold(state.deletionHold ?
+        'Deletions remain paused. BetterSync must first inspect the whole vault.' : undefined);
+      return false; // The inventory error is already reflected in status.
+    }
+    if(this.approvedDeletions&&!withinBatch(current,this.approvedDeletions))this.approvedDeletions=undefined;
+    if(!current.size&&state.deletionHold) {
+      delete state.deletionHold;
+      this.deletionDialog?.abort();
+      this.approvedDeletions=undefined;
+      await this.store.save();
+    }
+    if(state.deletionHold&&!this.approvedDeletions)this.deletionReview=current;
+    const held=!!this.deletionReview?.size;
+    this.showDeletionHold(held ?
+      `${current.size} missing items are protected. Check that the vault is available, then select Retry to review the deletions.` : undefined);
+    return held;
+  }
+  private showDeletionHold(failure?:string) {
+    this.ui.activity?.({type:'issue',scope:'deletions',failure});
+  }
+  private allowDeletion(path:string,rev:string|undefined):boolean {
+    return !this.stopped&&!this.vault.inventoryErrors?.size&&rev!==undefined&&this.deletionBatch.get(path)===rev
+      &&(!this.store.state.deletionHold||this.approvedDeletions?.get(path)===rev);
   }
   tick():Promise<void> {
     if(this.running) return this.running;
@@ -142,6 +217,7 @@ export class SyncEngine {
     return this.running;
   }
   private async cycle():Promise<void> {
+    this.deletionBatch=new Map();this.deletionReview=undefined;
     this.ui.status('Syncing…');
     try {
       const state=this.store.state;
@@ -163,6 +239,7 @@ export class SyncEngine {
       if(!this.store.state.initialized) {
         if(!await this.initialize()) return;
       }
+      const missing=await this.scanDeletions();
       let failed=!!inventoryErrors?.size;
       if(this.remote.uploadLocal && this.vault.staging?.sweep && Date.now()>=this.nextStageSweep) {
         const owned=new Set<string>();
@@ -213,9 +290,11 @@ export class SyncEngine {
       // Drain the remote backlog before authorizing writes, including foreign-protocol checks.
       this.showRejected();
       if(!caughtUp) {this.ui.status(failed?'Sync error':'Syncing…');return;}
+      const deletionsHeld=await this.prepareDeletions(missing);
       for(const path of [...this.dirty]) {
         if(this.stopped) return;
         if(this.store.state.incoming[path]||this.vault.inventoryUnavailable?.(path)) continue;
+        if(this.deletionBatch.has(path)&&!this.allowDeletion(path,this.store.state.files[path]?.rev))continue;
         const id=this.remote.identity ? await this.remote.identity(path) : documentId(path);
         if(Object.hasOwn(this.store.state.rejected??{},id)) {failed=true;continue;}
         this.dirty.delete(path);
@@ -229,7 +308,7 @@ export class SyncEngine {
       }
       this.cycleRetry=undefined;
       this.ui.activity?.({type:'issue',scope:'cycle'});
-      this.ui.status(failed || Object.keys(this.store.state.rejected??{}).length || Object.keys(this.store.state.transfers??{}).length || Object.keys(this.store.state.incoming).length ? 'Sync error' : this.hadConflict ? 'Conflict' : this.dirty.size ? 'Syncing…' : 'Synced');
+      this.ui.status(failed || deletionsHeld || Object.keys(this.store.state.rejected??{}).length || Object.keys(this.store.state.transfers??{}).length || Object.keys(this.store.state.incoming).length ? 'Sync error' : this.hadConflict ? 'Conflict' : this.dirty.size ? 'Syncing…' : 'Synced');
     } catch(error) {
       const failure=error instanceof SyncFailure ? error : new SyncFailure('data','Could not sync changes. Retry to continue.');
       this.cycleRetry=error instanceof PendingTransferFailure?nextRetry(this.cycleRetry?.failures):undefined;
@@ -462,12 +541,14 @@ export class SyncEngine {
       this.dirty.add(path);
       return;
     }
+    if(content===null&&!this.allowDeletion(path,base?.rev)){this.dirty.add(path);return;}
     if(content!==null) validateContent(path,content);
     const remote=await this.remote.getDocument(path);
     if(remote && remote._rev!==base?.rev) {await this.receive(remote);return;}
     if(!remote && base) throw new SyncFailure('data','A synced note is missing from the server.');
     const mtime=content===null ? Date.now() : sourceMtime ?? Date.now();
     try {
+      if(content===null&&!this.allowDeletion(path,base?.rev)){this.dirty.add(path);return;}
       let saved:FileDocument;
       this.ui.activity?.({type:'send',path,deleted:content===null});
       if(this.remote.writeContent) saved=await this.remote.writeContent(path,content,base?.rev,mtime);

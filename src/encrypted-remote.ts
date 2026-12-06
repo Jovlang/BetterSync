@@ -97,6 +97,7 @@ export class EncryptedRemote implements Remote {
     await ctx.stage(path,'source-hash',content instanceof ArrayBuffer?content.byteLength:undefined);
     const digest=await this.timed('baselineHash',()=>hashAsync(content,this.timing));
     if(digest===(base?.hash??null)) {if(op){delete outgoing[path];await ctx.store.save();}return {kind:'unchanged'};}
+    if(content===null&&ctx.allowDeletion?.(path,base?.rev)===false)return {kind:'changed'};
     // Unchanged inventory must not cost a network request per file.
     if(latest===undefined)latest=await this.wire.get(path);
     if(latest&&latest._rev!==base?.rev) {delete outgoing[path];await ctx.store.save();return {kind:'conflict',doc:await this.logical(latest)};}
@@ -167,7 +168,7 @@ export class EncryptedRemote implements Remote {
         if(!op.prepared) {op.prepared=await sealManifest(this.crypto,op.metadata,op.salt);await ctx.store.save();}
       }
       bytes=undefined;this.release();await ctx.stage(path,'manifest-commit');
-      if(ctx.stopped())return {kind:'changed'};
+      if(ctx.stopped()||deleted&&ctx.allowDeletion?.(path,base?.rev)===false)return {kind:'changed'};
       ctx.sending?.(path,deleted);
       try {return {kind:'accepted',doc:await this.logical(await this.wire.putManifest(op.prepared!,base?.rev)),digest};}
       catch(error) {

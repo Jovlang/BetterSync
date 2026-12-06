@@ -4,7 +4,7 @@ import {withTimeout} from './http';
 import {freshState, StateStore} from './local-state';
 import {StateFiles, StateRecoveryRequired, stateReference, validState, type StateReference} from './state-files';
 import {hash} from './paths';
-import {defaults, BetterSyncSettings, confirmSetup, encryptionCode, type Settings} from './settings';
+import {defaults, BetterSyncSettings, confirmSetup, confirmDeletions, encryptionCode, type Settings} from './settings';
 import {SyncEngine} from './sync-engine';
 import {ObsidianVault} from './vault-client';
 import {SyncFailure, type LocalSyncState, type SyncStatus} from './types';
@@ -264,6 +264,7 @@ export default class BetterSync extends Plugin {
           status:s=>this.setStatus(s),notice:m=>{new Notice(m,8000);},
           activity:event=>this.activity.accept(event),
           confirm:direction=>confirmSetup(this.app,direction),
+          confirmDeletions:(count,signal)=>confirmDeletions(this.app,count,signal),
           log:(event,path)=>console.debug('[BetterSync]',event,path??'')
         });
         this.setupIssue();

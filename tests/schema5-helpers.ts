@@ -48,11 +48,14 @@ export async function fixture() {
 }
 export async function device(remote:EncryptedRemote,configDir='.obsidian',activity?:EngineUI['activity'],caseInsensitive=false) {
   const host=await diskHost(configDir,caseInsensitive);let disk=freshState(remote.stateBinding),engine:SyncEngine,status:SyncStatus='Synced';
+  let reviewDeletions:EngineUI['confirmDeletions'];
   let failSave:((state:LocalSyncState)=>boolean)|undefined;const logs:string[]=[],notices:string[]=[];
   const boot=()=>{engine=new SyncEngine(host.vault,remote,new StateStore(structuredClone(disk),async s=>{
     if(failSave?.(s))throw new Error('simulated durable write failure');disk=structuredClone(s);
-  }),{activity,status:s=>{status=s;},notice:s=>notices.push(s),log:s=>logs.push(s),confirm:async d=>d});};boot();
+  }),{activity,status:s=>{status=s;},notice:s=>notices.push(s),log:s=>logs.push(s),confirm:async d=>d,
+    confirmDeletions:(count,signal)=>reviewDeletions?.(count,signal)??Promise.resolve(false)});};boot();
   return {host,remote,logs,notices,get disk(){return disk;},get engine(){return engine;},get status(){return status;},
+    reviewDeletions:(f:typeof reviewDeletions)=>{reviewDeletions=f;},
     failSave:(f:typeof failSave)=>{failSave=f;},restart:async()=>{await engine.stop();boot();await engine.start();},
     close:async()=>{await engine.stop();await host.cleanup();}};
 }

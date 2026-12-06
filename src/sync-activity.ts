@@ -11,7 +11,7 @@ export type ActivityEvent =
   | {type:'progress';path:string;done:number;total:number}
   | ({type:'end';completed?:boolean;failure?:string;pending?:boolean} & Work)
   | {type:'path-wait';path:string;reason?:string}
-  | {type:'issue';scope:'setup'|'cycle'|'records'|'inventory'|'cleanup';failure?:string};
+  | {type:'issue';scope:'setup'|'cycle'|'records'|'inventory'|'cleanup'|'deletions';failure?:string};
 
 export function activityFailure(error:unknown, attempt?:TransferAttempt):string {
   const cause=error instanceof Error && error.cause!==undefined ? error.cause : error;
@@ -39,7 +39,7 @@ export function activityLabel(work:Work):string {
 
 type Issue = {label:string;failure:string};
 type History = {at:number;label:string;failure?:string};
-const scopes = {setup:'Sync setup',cycle:'Sync check',records:'Incoming changes',inventory:'Vault inventory',cleanup:'Temporary downloads'};
+const scopes = {setup:'Sync setup',cycle:'Sync check',records:'Incoming changes',inventory:'Vault inventory',cleanup:'Temporary downloads',deletions:'Mass deletion protection'};
 
 /** In-memory only: paths and activity are never persisted, synced or sent to console logs. */
 export class SyncActivity {
