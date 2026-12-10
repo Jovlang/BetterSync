@@ -29,20 +29,25 @@ test('a new authenticated attachment revision reuses a matching local file on th
   const path='match.bin',original=contents(65),{f,a,b,c,close}=await three(path,original);
   try {
     const old=a.disk.files[path]!;
-    const localTime=(await b.host.vault.modificationTime(path))!;
-    const counts=[a,b,c].map(d=>d.host.operations.length);
+    const clients=[a,b,c];
+    const localTimes=await Promise.all(clients.map(d=>d.host.vault.modificationTime(path)));
+    const counts=clients.map(d=>d.host.operations.length);
     let localReads=0;
     const read=b.host.adapter.readBinary;
     b.host.adapter.readBinary=async p=>{if(p===path)localReads++;return read(p);};
     const revision=await reissue(f,a,path);
     assert.notEqual(revision._rev,old.rev);
-    assert.notEqual(revision.mtime,localTime);
+    for(const mtime of localTimes) {
+      assert.notEqual(mtime,undefined);
+      assert.notEqual(revision.mtime,mtime);
+    }
     const chunkGets=f.wire.chunkGets,writes=f.wire.manifestPuts;
     await c.restart();
     await settle(a,b,c);
-    for(const [i,d] of [a,b,c].entries()) {
+    for(const [i,d] of clients.entries()) {
       assert.deepEqual(d.disk.files[path],{rev:revision._rev,hash:hash(original.buffer)});
-      assert.equal(await d.host.vault.modificationTime(path),localTime);
+      assert.equal(await d.host.vault.modificationTime(path),localTimes[i],
+        `client ${i+1} preserves its original mtime`);
       assert.equal(d.host.operations.length,counts[i],'no staging write or vault rewrite');
       assert.equal(d.disk.incoming[path],undefined);
       assert.equal(d.status,'Synced');
