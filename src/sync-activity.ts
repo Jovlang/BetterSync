@@ -16,10 +16,11 @@ export type ActivityEvent =
 export function activityFailure(error:unknown, attempt?:TransferAttempt):string {
   const cause=error instanceof Error && error.cause!==undefined ? error.cause : error;
   if(cause instanceof Error && cause.message==='File exceeds 200 MiB.') return 'File exceeds the 200 MiB sync limit. It stays on this device.';
-  if(attempt?.paused) return attempt.reason==='interrupted'
-    ? 'Transfer interrupted. Select Retry to resume.'
-    : 'Transfer paused after repeated failures. Select Retry to try again.';
   if(error instanceof PersistenceFailure) return 'Could not save sync progress. Check available storage, then select Retry.';
+  if(attempt?.paused) return 'Transfer paused after repeated failures. Select Retry to try again.';
+  if(attempt?.reason==='interrupted') return 'Transfer interrupted. BetterSync will retry automatically.';
+  if(attempt?.reason==='native-request-pending') return 'A server request timed out or is still pending. BetterSync will retry automatically.';
+  if(attempt?.reason==='temporary') return 'Could not reach the sync server. BetterSync will try again.';
   if(cause instanceof PendingTransferFailure) return 'A server request timed out or is still pending. BetterSync will retry automatically.';
   if(cause instanceof SyncFailure && cause.kind==='temporary') return 'Could not reach the sync server. BetterSync will try again.';
   if(cause instanceof SyncFailure && cause.kind==='configuration') return 'Sync needs attention. Check the connection and setup, then select Retry.';

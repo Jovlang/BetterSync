@@ -229,7 +229,8 @@ test('changed same-size source gets a new version; deleted pending source never 
   } finally {await a.close();}
 });
 
-test('staging partial append rebuilds safely, conflicting local binary survives, repeated error cannot block unrelated files',async()=>{
+test('interrupted staging append retries automatically and preserves conflicting local bytes',async t=>{
+  const clock=Date.now;let advance=0;t.mock.method(Date,'now',()=>clock()+advance);
   const f=await fixture(),a=await device(await f.remote()),b=await device(await f.remote()),c=await device(await f.remote());
   try {
     for(const d of [a,b,c])await d.engine.start();
@@ -238,24 +239,25 @@ test('staging partial append rebuilds safely, conflicting local binary survives,
     await a.host.seed(path,remote);await a.engine.changed(path);await settle(a,c);
     await b.host.seed(path,new Uint8Array(CHUNK_BYTES+9).fill(3));
     const append=b.host.vault.staging.append;let broken=true;
-    b.host.vault.staging.append=async(id,data)=>{if(broken){await append(id,data.slice(0,7));throw new Error('interrupted append');}await append(id,data);};
-    await b.engine.tick();await b.engine.tick();assert.ok(b.disk.transfers?.[path]?.paused);
+    b.host.vault.staging.append=async(id,data)=>{if(broken){await append(id,data.slice(0,7));throw Object.assign(new Error('interrupted append'),{code:'EINTR'});}await append(id,data);};
+    await b.engine.tick();advance+=60001;await b.engine.tick();
+    assert.equal(b.disk.transfers?.[path]?.paused,false);assert.equal(b.disk.transfers?.[path]?.reason,'interrupted');
+    assert.equal(b.status,'Syncing…');
     await b.host.seed('unrelated.md',new TextEncoder().encode('continues'));await b.engine.changed('unrelated.md');await b.engine.tick();
-    assert.ok(await b.remote.getDocument('unrelated.md'));broken=false;await b.engine.retry();await settle(a,b,c);
+    assert.ok(await b.remote.getDocument('unrelated.md'));broken=false;advance+=60001;await settle(a,b,c);
     assert.equal(createHash('sha256').update(await readFile(join(b.host.root,path))).digest('hex'),createHash('sha256').update(remote).digest('hex'));
     const copies=(await b.host.vault.listFiles()).filter(p=>p.includes('.sync-conflict-'));
     assert.equal(copies.length,1);assert.equal((await readFile(join(b.host.root,copies[0]!)))[0],3);
   } finally {await a.close();await b.close();await c.close();}
 });
 
-test('schema-5 read interruption pauses before another startup read; oversize rejects before read',async()=>{
+test('schema-5 read interruption retries on startup; oversize rejects before read',async()=>{
   const f=await fixture(),a=await device(await f.remote());
   try {
     await a.engine.start();await a.host.seed('read.mov',new Uint8Array(CHUNK_BYTES));await a.engine.changed('read.mov');
     a.failSave(s=>s.outgoing?.['read.mov']!==undefined);await a.engine.tick();a.failSave(undefined);
-    let reads=0;const read=a.host.vault.read.bind(a.host.vault);a.host.vault.read=async p=>{reads++;return read(p);};
-    await a.restart();assert.equal(reads,0);assert.equal(a.disk.transfers?.['read.mov']?.paused,true);
-    await a.engine.retry();assert.ok(await a.remote.getDocument('read.mov'));
+    await a.restart();assert.equal(a.disk.transfers?.['read.mov'],undefined);
+    assert.ok(await a.remote.getDocument('read.mov'));
     const stat=a.host.adapter.stat;a.host.adapter.stat=async p=>p==='large.mov'?{type:'file',mtime:1,size:MAX_FILE_BYTES+1}:stat(p);
     let readBinary=false;const rb=a.host.adapter.readBinary;a.host.adapter.readBinary=async p=>{if(p==='large.mov')readBinary=true;return rb(p);};
     await a.engine.changed('large.mov');await a.engine.tick();assert.equal(readBinary,false);
@@ -273,18 +275,23 @@ test('lost manifest acknowledgement followed by local deletion is reconciled wit
   } finally {await a.close();}
 });
 
-test('a second interrupted chunk recovery pauses durably; explicit retry uses original immutable IDs',async()=>{
-  const f=await fixture(),a=await device(await f.remote());
+test('repeated chunk interruption backs off and automatically reuses original immutable IDs',async t=>{
+  const clock=Date.now;let advance=0;t.mock.method(Date,'now',()=>clock()+advance);
+  const f=await fixture(),activity=new SyncActivity(),a=await device(await f.remote(),'.obsidian',event=>activity.accept(event));
   try {
     await a.engine.start();await a.host.seed('restart.mov',new Uint8Array(CHUNK_BYTES*6));await a.engine.changed('restart.mov');
     a.failSave(s=>(s.outgoing?.['restart.mov']?.next??0)>=4);await a.engine.tick();
     const version=a.disk.outgoing!['restart.mov']!.metadata.version,ids=a.disk.outgoing!['restart.mov']!.metadata.chunks;
     assert.equal(f.wire.chunkPuts,4);await a.restart();assert.equal(f.wire.chunkPuts,4);
-    a.failSave(undefined);await a.restart();assert.equal(a.disk.transfers?.['restart.mov']?.paused,true);
+    a.failSave(undefined);await a.restart();assert.equal(a.disk.transfers?.['restart.mov']?.paused,false);
+    assert.ok(a.disk.transfers?.['restart.mov']?.retryAt);assert.equal(a.status,'Syncing…');
+    assert.equal(activity.failures.get('upload\0restart.mov')?.failure,'Transfer interrupted. BetterSync will retry automatically.');
     await a.host.seed('ok.md',new TextEncoder().encode('available'));await a.engine.changed('ok.md');await a.engine.tick();
-    assert.ok(await a.remote.getDocument('ok.md'));await a.engine.retry();await settle(a);
+    assert.ok(await a.remote.getDocument('ok.md'));assert.equal(f.wire.chunkPuts,4);
+    advance+=60001;await settle(a);
     const m=await decryptMetadata(f.key,(await a.remote.getDocument('restart.mov'))!.manifest!,syncPath);
     assert.equal(m.version,version);assert.deepEqual(m.chunks,ids);assert.equal(f.wire.chunkPuts,6);
+    assert.equal(activity.failures.has('upload\0restart.mov'),false);
   } finally {await a.close();}
 });
 
@@ -313,7 +320,7 @@ for(const boundary of ['captured','installed'] as const)test(`staged installatio
     const rename=b.host.adapter.rename,copy=b.host.adapter.copy;
     b.host.adapter.rename=async(from,to)=>{await rename(from,to);if(boundary==='captured'&&!crashed){crashed=true;throw new PersistenceFailure('simulated crash');}};
     b.host.adapter.copy=async(from,to)=>{await copy(from,to);if(boundary==='installed'&&to==='race.bin'&&!crashed){crashed=true;throw new PersistenceFailure('simulated crash');}};
-    await b.engine.tick();await b.restart();await b.engine.retry();await settle(a,b);
+    await b.engine.tick();await b.restart();await settle(a,b);
     assert.equal((await readFile(join(b.host.root,'race.bin')))[0],2);
     const copies=(await b.host.vault.listFiles()).filter(p=>p.includes('.sync-conflict-'));
     assert.ok(copies.length>=1);assert.ok((await Promise.all(copies.map(p=>readFile(join(b.host.root,p))))).some(v=>v[0]===3));

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp, mkdir, readdir, readFile, writeFile, appendFile, stat, copyFile, rm, rename, utimes} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {tmpdir} from 'node:os';
+import {setTimeout as wait} from 'node:timers/promises';
 import {join, dirname} from 'node:path';
 import {build} from 'esbuild';
 import type {App} from 'obsidian';
@@ -122,7 +123,7 @@ export async function freshEncryptedTree(remote:()=>Promise<EncryptedRemote>, in
     let b=make(destination.vault,downloadRemote,freshState(downloadRemote.stateBinding));engine=b.engine;
     destination.setFailBinaryCreate(!!interrupt);await engine.start();
     if(interrupt){
-      assert.equal(b.status(),'Sync error');
+      assert.equal(b.status(),'Syncing…');
       assert.ok(b.logs.includes('incoming local-write failed (operation EBUSY)'));
       assert.ok(!b.logs.join('\n').includes('private synthetic payload'));
       for(const path of fixtures.keys())assert.ok(!b.logs.join('\n').includes(path));
@@ -133,6 +134,8 @@ export async function freshEncryptedTree(remote:()=>Promise<EncryptedRemote>, in
         await engine.stop();
         b=make(destination.vault,downloadRemote,saved);engine=b.engine;await engine.start();
       }
+      const deadline=Math.max(0,...Object.values(saved.transfers??{}).map(attempt=>attempt.retryAt??0));
+      await wait(Math.max(0,deadline-Date.now()+1));
     }
     await engine.tick();
     assert.equal(b.status(),'Synced');assert.equal(Object.keys(b.disk().incoming).length,0);

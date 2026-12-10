@@ -2,32 +2,43 @@ import {StateStore, PersistenceFailure} from './local-state';
 import {SyncFailure, PendingTransferFailure, type TransferAttempt, type EngineUI} from './types';
 import {nextRetry} from './retry-delay';
 
+/** A single path is queued for automatic replay; other paths can proceed. */
+export class TransferRetry extends Error {
+  constructor(public waiting=false) {super('Attachment transfer will retry automatically.');}
+}
+
+export function isAutoRetry(attempt?:TransferAttempt):boolean {
+  return !!attempt&&!attempt.paused&&['interrupted','temporary','native-request-pending'].includes(attempt.reason??'');
+}
+
 /** Body-free write-ahead markers. A process kill cannot run a catch/finally block. */
 export class TransferSafety {
   private waits=new WeakMap<TransferAttempt,{since:number;delay:number;ended?:number}>();
   private current?:string;
   constructor(private store:StateStore, private ui:EngineUI,private backoff=false) {}
   async recover():Promise<void> {
-    let changed=false,interrupted=false;
+    let changed=false;
     for(const attempt of Object.values(this.store.state.transfers??{})) {
-      if(!attempt.active) {
-        // Older versions permanently paused transfers after native timeouts.
-        if(attempt.paused&&attempt.reason==='native-request-pending') {
-          attempt.paused=false;attempt.failures=0;delete attempt.reason;
-          delete attempt.retryAt;delete attempt.networkFailures;changed=true;
-        }
-        continue;
+      if(attempt.active) {
+        // Resume through the normal journals, even after repeated crashes.
+        // Back off after the first replay to avoid immediately repeating a crash on startup.
+        const previous=attempt.recoveries??0;
+        const retry=nextRetry(previous);
+        attempt.recoveries=retry.failures;
+        attempt.active=false;attempt.paused=false;attempt.failures=0;attempt.reason='interrupted';
+        delete attempt.networkFailures;
+        if(previous>0)attempt.retryAt=retry.at;else delete attempt.retryAt;
+        changed=true;
+        this.ui.log(`transfer interrupted stage=${attempt.stage} bytes=${attempt.size??'unknown'}`);
+      } else if(attempt.paused&&['native-request-pending','interrupted'].includes(attempt.reason??'')) {
+        // Migrate legacy pauses without discarding the transfer's progress.
+        attempt.paused=false;attempt.failures=0;attempt.reason='interrupted';
+        delete attempt.retryAt;delete attempt.networkFailures;changed=true;
       }
-      if(['chunk-network','manifest-commit'].includes(attempt.stage)&&(attempt.recoveries??0)<1) {
-        attempt.recoveries=(attempt.recoveries??0)+1;attempt.active=false;changed=true;continue;
-      }
-      attempt.active=false;attempt.paused=true;attempt.reason='interrupted';changed=true;interrupted=true;
-      this.ui.log(`transfer interrupted stage=${attempt.stage} bytes=${attempt.size??'unknown'}`);
     }
     if(changed)await this.store.save();
-    if(interrupted)this.notice();
   }
-  private notice() {this.ui.notice('An attachment transfer is paused after failure or interruption. Your local files are kept. Use Retry to try it again. Other files can continue syncing.');}
+  private notice() {this.ui.notice('An attachment transfer is paused after repeated failures. Your local files are kept. Use Retry to try it again. Other files can continue syncing.');}
   async retry():Promise<string[]> {
     const paths=Object.keys(this.store.state.transfers??{});
     for(const attempt of Object.values(this.store.state.transfers??{})) {
@@ -55,7 +66,7 @@ export class TransferSafety {
     // A deleted local source must not remain stuck behind its old upload marker.
     if(direction==='upload' && size===null)delete transfers[path];
     if(transfers[path]?.paused)throw new SyncFailure('data','Attachment transfer is paused. Use Retry.');
-    if((transfers[path]?.retryAt??0)>Date.now())throw new SyncFailure('data','Attachment retry is waiting for backoff.');
+    if((transfers[path]?.retryAt??0)>Date.now())throw new TransferRetry(true);
     const attempt=transfers[path]??{direction,stage:'start',active:false,failures:0,paused:false};
     transfers[path]=attempt;attempt.direction=direction;attempt.active=true;
     const wait=this.waits.get(attempt);
@@ -77,13 +88,14 @@ export class TransferSafety {
       if(error instanceof PersistenceFailure)throw error;
       attempt.active=false;
       let delay=0;
-      const temporary=error instanceof SyncFailure&&error.kind==='temporary';
+      const temporary=error instanceof TransferRetry||error instanceof SyncFailure&&error.kind==='temporary';
       const timedOut=error instanceof PendingTransferFailure;
-      attempt.reason=timedOut?'native-request-pending':error instanceof SyncFailure?error.kind:'operation';
-      if(temporary) {
+      const interrupted=error instanceof Error&&(error.name==='AbortError'||('code' in error&&['EINTR','EBUSY'].includes(String(error.code))));
+      attempt.reason=timedOut?'native-request-pending':interrupted?'interrupted':temporary?'temporary':error instanceof SyncFailure?error.kind:'operation';
+      if(temporary||interrupted) {
         // A still-settling native request keeps its HTTP slot. Waiting for
         // that slot is not a local failure and must not trigger a safety pause.
-        if(this.backoff||timedOut) {
+        if(this.backoff||timedOut||interrupted) {
           const retry=nextRetry(attempt.networkFailures);
           delay=retry.delay;attempt.networkFailures=retry.failures;attempt.retryAt=retry.at;
         }
@@ -96,6 +108,7 @@ export class TransferSafety {
       await this.store.save();
       if(attempt.paused)this.notice();
       if(error instanceof SyncFailure && error.kind==='configuration')throw error;
+      if(temporary||interrupted)throw new TransferRetry();
       // A per-attachment failure must not abort unrelated uploads or feed rows.
       const failure=new SyncFailure('data','Attachment transfer failed. Pending work is retained.');
       failure.cause=error;

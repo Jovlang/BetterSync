@@ -4,7 +4,7 @@ import {preserveConflict} from './conflict-handler';
 import {validateDocument} from './couch-client';
 import {INLINE_FILE_BYTES} from './encrypted-protocol';
 import {StateStore, PersistenceFailure} from './local-state';
-import {TransferSafety} from './transfer-safety';
+import {TransferSafety, TransferRetry, isAutoRetry} from './transfer-safety';
 import {activityFailure, type ActivityDirection} from './sync-activity';
 import {nextRetry} from './retry-delay';
 import {PendingTransferFailure, SyncFailure, type FileDocument, type Remote, type VaultClient, type EngineUI, type Content} from './types';
@@ -64,7 +64,7 @@ export class SyncEngine {
       this.ui.activity?.({type:'end',path,direction,completed:result===true,pending:result===undefined});
     } catch(error) {
       const attempt=this.store.state.transfers?.[path];
-      const waiting=error instanceof SyncFailure && error.message==='Attachment retry is waiting for backoff.';
+      const waiting=error instanceof TransferRetry && error.waiting;
       show=!waiting && !(error instanceof SyncFailure && error.message==='Attachment transfer is paused. Use Retry.');
       this.ui.activity?.({type:'end',path,direction,failure:waiting?undefined:activityFailure(error,attempt),pending:waiting});
       throw error;
@@ -104,7 +104,7 @@ export class SyncEngine {
     await this.dropExcludedState();
     await this.transfers.recover();
     for(const [path,attempt] of Object.entries(this.store.state.transfers??{})) {
-      if(attempt.paused)this.ui.activity?.({type:'end',path,direction:attempt.direction==='download'&&(this.store.state.incoming[path]?.doc.deleted||path.endsWith('/'))?'apply':attempt.direction,
+      if(attempt.paused||isAutoRetry(attempt))this.ui.activity?.({type:'end',path,direction:attempt.direction==='download'&&(this.store.state.incoming[path]?.doc.deleted||path.endsWith('/'))?'apply':attempt.direction,
         failure:activityFailure(undefined,attempt)});
     }
     const enqueue=(path:string)=>{if(this.ownsPath(path))this.dirty.add(path);};
@@ -255,7 +255,7 @@ export class SyncEngine {
       }
       for(const p of Object.keys(this.store.state.incoming)) {
         try {await this.finishIncoming(p,true);}
-        catch(error) {if(error instanceof PersistenceFailure || (error instanceof SyncFailure && error.kind==='configuration')) throw error;failed=true;this.ui.log('could not apply queued note');}
+        catch(error) {if(error instanceof PersistenceFailure || (error instanceof SyncFailure && error.kind==='configuration')) throw error;if(!(error instanceof TransferRetry)){failed=true;this.ui.log('could not apply queued note');}}
       }
       // Incoming operations are durably queued before application. A failed file
       // stays queued while the checkpoint and unrelated files continue forward.
@@ -272,6 +272,7 @@ export class SyncEngine {
             await this.receive(doc);
           } catch(error) {
             if(error instanceof PersistenceFailure || (error instanceof SyncFailure && ['temporary','configuration'].includes(error.kind))) throw error;
+            if(error instanceof TransferRetry)continue;
             // Invalid server records remain recorded for diagnostics; valid files
             // that could not be written already have a persistent incoming entry.
             if((this.remote.stateBinding && !change.doc) || !Object.values(this.store.state.incoming).some(op=>op.doc._id===change.id)) {
@@ -302,13 +303,18 @@ export class SyncEngine {
         catch(error) {
           this.dirty.add(path);
           if(error instanceof PersistenceFailure || (error instanceof SyncFailure && ['temporary','configuration'].includes(error.kind))) throw error;
+          if(error instanceof TransferRetry)continue;
           failed=true; if(error instanceof Error && error.message.includes('200 MiB'))this.ui.notice('File exceeds the 200 MiB sync limit: '+path);
           this.ui.log('could not upload local note');
         }
       }
       this.cycleRetry=undefined;
       this.ui.activity?.({type:'issue',scope:'cycle'});
-      this.ui.status(failed || deletionsHeld || Object.keys(this.store.state.rejected??{}).length || Object.keys(this.store.state.transfers??{}).length || Object.keys(this.store.state.incoming).length ? 'Sync error' : this.hadConflict ? 'Conflict' : this.dirty.size ? 'Syncing…' : 'Synced');
+      const autoRetry=(path:string)=>isAutoRetry(state.transfers?.[path]);
+      const transfers=Object.keys(state.transfers??{}),incoming=Object.keys(state.incoming);
+      const errors=failed||deletionsHeld||Object.keys(state.rejected??{}).length
+        ||transfers.some(path=>!autoRetry(path))||incoming.some(path=>!autoRetry(path));
+      this.ui.status(errors?'Sync error':this.hadConflict?'Conflict':this.dirty.size||transfers.length||incoming.length?'Syncing…':'Synced');
     } catch(error) {
       const failure=error instanceof SyncFailure ? error : new SyncFailure('data','Could not sync changes. Retry to continue.');
       this.cycleRetry=error instanceof PendingTransferFailure?nextRetry(this.cycleRetry?.failures):undefined;

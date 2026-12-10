@@ -47,7 +47,7 @@ async function settle(devices:Awaited<ReturnType<typeof clients>>['devices']) {
   for(let i=0;i<3;i++)for(const d of devices)await d.engine.tick();
 }
 
-test('88 MiB real AES-GCM/multipart pipeline survives accepted upload interruption, restart and explicit retry on three clients',async()=>{
+test('88 MiB real AES-GCM/multipart pipeline survives accepted upload interruption, automatic restart recovery on three clients',async()=>{
   const {devices,wire,crypto}=await clients();const [a,b,c]=devices;
   const path='private-video.mov',bytes=new Uint8Array(88*1024*1024);
   for(let i=0;i<bytes.length;i+=65536)bytes[i]=(i/65536)%251;
@@ -59,11 +59,10 @@ test('88 MiB real AES-GCM/multipart pipeline survives accepted upload interrupti
   assert.equal(a!.disk.transfers?.[path]?.stage,'attachment-upload');
   assert.ok(JSON.stringify(a!.disk).length<5000,'journal never contains the large body');
   a!.failSave(undefined);a!.vault.reads=0;await a!.restart();
-  assert.equal(a!.disk.transfers?.[path]?.paused,true);assert.equal(a!.vault.reads,0);
+  assert.equal(a!.disk.transfers?.[path],undefined);assert.notEqual(a!.status,'Sync error');
   a!.vault.files.set('unrelated.md','still usable');await a!.engine.changed('unrelated.md');
   await a!.engine.tick();assert.ok(await a!.remote.getDocument('unrelated.md'));
-  assert.equal(a!.status,'Sync error');
-  await a!.engine.retry();await settle(devices);
+  await settle(devices);
   for(const d of [a!,b!,c!]) {
     const result=await d.vault.read(path);assert.ok(result instanceof ArrayBuffer);
     assert.equal(result.byteLength,bytes.length);assert.equal(await rawHashAsync(result),expected);

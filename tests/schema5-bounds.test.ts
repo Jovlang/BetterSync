@@ -105,6 +105,7 @@ test('three clients recover from repeated native download and sync-check timeout
     for(const d of [a,b,c])await d.engine.start();
     await a.host.seed(path,content);await a.engine.changed(path);await settle(a,c);
     holdChunks=true;await b.engine.tick();
+    assert.equal(b.status,'Syncing…');
     const inFlight=downloads;assert.ok(inFlight>0&&inFlight<=2);
     for(let i=0;i<3;i++){
       advance+=11000;await b.engine.tick();
@@ -130,7 +131,7 @@ test('three clients recover from repeated native download and sync-check timeout
   }finally{held.forEach(release=>release());await a.close();await b.close();await c.close();}
 });
 
-test('startup clears legacy network pauses but leaves local interruption pauses in place',async()=>{
+test('startup clears legacy network and local interruption pauses',async()=>{
   const f=await fixture(),a=await device(await f.remote()),b=await device(await f.remote());
   try{
     await a.engine.start();await b.engine.start();
@@ -144,7 +145,9 @@ test('startup clears legacy network pauses but leaves local interruption pauses 
     await b.restart();
     assert.equal(b.disk.transfers?.['old.pdf'],undefined);
     assert.equal((await b.host.vault.read('old.pdf') as ArrayBuffer).byteLength,CHUNK_BYTES+1);
-    assert.equal(b.disk.transfers?.['local.pdf']?.paused,true);
+    assert.equal(b.disk.transfers?.['local.pdf'],undefined);
+    assert.ok(await b.remote.getDocument('local.pdf'));
+    assert.notEqual(b.status,'Sync error');
     assert.equal(b.notices.length,0);
   }finally{await a.close();await b.close();}
 });
