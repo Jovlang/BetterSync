@@ -8,7 +8,7 @@ import {decodeBinary,hashAsync,rawHashAsync,validateContent} from './paths';
 import {sha256} from '@noble/hashes/sha2.js';
 import {bytesToHex} from '@noble/hashes/utils.js';
 import {preserveConflict} from './conflict-handler';
-import {SyncFailure,type Remote,type FileDocument,type Content,type Sequence,type TransferContext,type Baseline,type UploadResult,type LocalApplyResult,type Incoming} from './types';
+import {SyncFailure,type Remote,type FetchRevision,type FileDocument,type Content,type Sequence,type TransferContext,type Baseline,type UploadResult,type LocalApplyResult,type Incoming} from './types';
 export class EncryptedRemote implements Remote {
   private context?:TransferContext;
   readonly diagnostics={sourceBytes:0,peakSourceBytes:0,maxChunkBytes:0,uploadedChunks:0,downloadedChunks:0};
@@ -51,11 +51,15 @@ export class EncryptedRemote implements Remote {
     const bytes=await openInline(this.crypto,r,m);
     return doc.path.endsWith('.md')?new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes):bytes;
   }
-  async getChanges(since:Sequence) {
-    const page=await this.wire.changes(since),results=[];
+  async getChanges(since:Sequence,retry:FetchRevision[]=[]) {
+    const page=await this.wire.changes(since,retry),results=[];
     for(const row of page.results) {
+      if('retryRev' in row){results.push({seq:page.lastSequence,id:row.id,retryRev:row.retryRev});continue;}
       if(!('record' in row)){results.push({seq:page.lastSequence,id:row.id});continue;}
-      const doc=await this.changedDocument(row.record);if(doc)results.push({seq:page.lastSequence,id:row.id,doc});
+      const doc=await this.changedDocument(row.record);
+      if(doc)results.push({seq:page.lastSequence,id:row.id,doc});
+      else if(this.context?.store.state.pendingFetch?.[row.id]||this.context?.store.state.rejected?.[row.id])
+        results.push({seq:page.lastSequence,id:row.id,excluded:true as const});
     }
     return {results,last_seq:page.lastSequence,sourceRows:page.sourceRows};
   }

@@ -16,10 +16,12 @@ export interface LocalSyncState {
   deletionHold?: true;
   files: Record<string, Baseline>; incoming: Record<string, Incoming>;
   rejected?: Record<string, unknown>;
+  pendingFetch?: Record<string,string>;
   transfers?: Record<string, TransferAttempt>;
   outgoing?:Record<string,import('./encrypted-protocol').Outgoing>;
 }
-export interface RemoteChanges { results: {seq: Sequence; id: string; doc?: unknown; deleted?: boolean}[]; last_seq: Sequence; pending?: number; sourceRows?: number }
+export interface FetchRevision {id:string;rev:string}
+export interface RemoteChanges { results: {seq: Sequence; id: string; doc?: unknown; deleted?: boolean; retryRev?:string; excluded?:true}[]; last_seq: Sequence; pending?: number; sourceRows?: number }
 export type LocalApplyResult = {digest:string|null;conflicts:string[];recheckLocal?:()=>Promise<boolean>} | 'superseded' | undefined;
 export interface LocalContentMatch {
   /** Local baseline digest, which is not the wire digest for binary files. */
@@ -47,7 +49,7 @@ export interface Remote {
   getDocument(path: string): Promise<FileDocument | null>;
   putDocument(doc: FileDocument, bytes?: ArrayBuffer): Promise<FileDocument>;
   deleteDocument(doc: FileDocument): Promise<FileDocument>;
-  getChanges(since: Sequence): Promise<RemoteChanges>;
+  getChanges(since: Sequence,retry?:FetchRevision[]): Promise<RemoteChanges>;
 }
 export type UploadResult = {kind:'unchanged'}|{kind:'changed'}|{kind:'conflict';doc:FileDocument}|{kind:'accepted';doc:FileDocument;digest:string|null};
 export interface TransferContext {

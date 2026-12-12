@@ -24,6 +24,7 @@ export class SyncEngine {
   private pathWaits = new Map<string,string>();
   private fullScan=true;
   private nextStageSweep=0;
+  private fetchRetries=new Map<string,ReturnType<typeof nextRetry>>();
   private cycleRetry?:ReturnType<typeof nextRetry>;
   private hadConflict = false;
   private deletionBatch:DeletionBatch=new Map();
@@ -88,7 +89,9 @@ export class SyncEngine {
   }
   private showRejected():void {
     const count=Object.keys(this.store.state.rejected??{}).length;
-    this.ui.activity?.({type:'issue',scope:'records',failure:count? 'Some incoming changes could not be validated or applied. Check the sync setup.':undefined});
+    const pending=Object.keys(this.store.state.pendingFetch??{}).length;
+    this.ui.activity?.({type:'issue',scope:'records',failure:count?'Some incoming changes could not be validated or applied. Check the sync setup.':
+      pending?'Some changes could not be downloaded. BetterSync will retry automatically.':undefined});
   }
   private ownsRecord(id:string):boolean {return this.remote.ownsRecord?.(id)??id.startsWith('file:');}
   private ownsPath(path:string):boolean {return this.vault.isAllowed(path);}
@@ -186,6 +189,14 @@ export class SyncEngine {
   async retry():Promise<void> {
     await this.running;
     for(const path of await this.transfers.retry())if(this.ownsPath(path))this.dirty.add(path);
+    this.fetchRetries.clear();
+    // Earlier builds quarantined lookup errors without retaining the revision.
+    // On explicit Retry, revalidate those records from the authenticated feed.
+    const state=this.store.state;
+    if(this.remote.uploadLocal&&Object.keys(state.rejected??{}).length) {
+      state.lastSequence=0;
+      await this.store.save();
+    }
     this.blocked=false;this.cycleRetry=undefined;await this.tick();
     const batch=this.deletionReview;
     if(this.stopped||!batch?.size||this.deletionDialog||!this.ui.confirmDeletions)return;
@@ -308,17 +319,45 @@ export class SyncEngine {
         }
       }
       for(const p of Object.keys(this.store.state.incoming)) {
+        const id=state.incoming[p]!.doc._id;
+        if(state.pendingFetch?.[id]||state.rejected?.[id])continue;
         try {await this.finishIncoming(p,true);}
         catch(error) {if(error instanceof PersistenceFailure || (error instanceof SyncFailure && error.kind==='configuration')) throw error;if(!(error instanceof TransferRetry)){failed=true;this.ui.log('could not apply queued note');}}
       }
       // Incoming operations are durably queued before application. A failed file
       // stays queued while the checkpoint and unrelated files continue forward.
+      // Bound retry work per poll. An unresolved ID blocks only its own path.
+      const retry=Object.entries(state.pendingFetch??{})
+        .filter(([id])=>(this.fetchRetries.get(id)?.at??0)<=Date.now())
+        .slice(0,16).map(([id,rev])=>({id,rev}));
       let caughtUp=false;
       for(let page=0;page<20 && !this.stopped;page++) {
-        const changes=await this.remote.getChanges(this.store.state.lastSequence);
+        const changes=await this.remote.getChanges(state.lastSequence,retry.filter(item=>state.pendingFetch?.[item.id]===item.rev));
+        let fetchChanged=false;
         for(const change of changes.results) {
           if(this.stopped) return;
           if(!this.ownsRecord(change.id)) continue;
+          const pending=state.pendingFetch?.[change.id];
+          if(change.retryRev) {
+            const queue=state.pendingFetch??=Object.create(null);
+            // Move a repeat failure behind other waiting records.
+            delete queue[change.id];
+            queue[change.id]=change.retryRev;
+            if(pending===change.retryRev)this.fetchRetries.set(change.id,nextRetry(this.fetchRetries.get(change.id)?.failures));
+            else this.fetchRetries.delete(change.id);
+            fetchChanged=true;
+            continue;
+          }
+          if(pending) {
+            delete state.pendingFetch![change.id];
+            this.fetchRetries.delete(change.id);
+            fetchChanged=true;
+          }
+          if(change.excluded) {
+            if(state.rejected)delete state.rejected[change.id];
+            fetchChanged=true;
+            continue;
+          }
           try {
             if(change.deleted) throw new SyncFailure('data','A note was removed outside BetterSync.');
             const doc=this.remote.validateIncoming ? await this.remote.validateIncoming(change.doc) : validateDocument(change.doc);
@@ -336,7 +375,7 @@ export class SyncEngine {
             failed=true; this.ui.log('could not apply remote note');
           }
         }
-        if(this.store.state.lastSequence!==changes.last_seq) {
+        if(fetchChanged||this.store.state.lastSequence!==changes.last_seq) {
           this.store.state.lastSequence=changes.last_seq;
           await this.store.save();
         }
@@ -369,6 +408,7 @@ export class SyncEngine {
           continue;
         }
         const id=this.remote.identity ? await this.remote.identity(path) : documentId(path);
+        if(state.pendingFetch?.[id])continue;
         if(Object.hasOwn(this.store.state.rejected??{},id)) {failed=true;continue;}
         this.dirty.delete(path);
         try {await this.push(path);}
@@ -386,7 +426,7 @@ export class SyncEngine {
       const transfers=Object.keys(state.transfers??{}),incoming=Object.keys(state.incoming);
       const errors=failed||deletionsHeld||Object.keys(state.rejected??{}).length
         ||transfers.some(path=>!autoRetry(path))||incoming.some(path=>!autoRetry(path));
-      this.ui.status(errors?'Sync error':this.hadConflict?'Conflict':this.dirty.size||transfers.length||incoming.length?'Syncing…':'Synced');
+      this.ui.status(errors?'Sync error':this.hadConflict?'Conflict':this.dirty.size||transfers.length||incoming.length||Object.keys(state.pendingFetch??{}).length?'Syncing…':'Synced');
     } catch(error) {
       const failure=error instanceof SyncFailure ? error : new SyncFailure('data','Could not sync changes. Retry to continue.');
       this.cycleRetry=error instanceof PendingTransferFailure?nextRetry(this.cycleRetry?.failures):undefined;
@@ -409,6 +449,7 @@ export class SyncEngine {
         for(const row of page.results) {
           if(!this.ownsRecord(row.id))continue;
           // Unknown or invalid records cannot establish that the remote is empty.
+          if(row.excluded)continue;
           if(row.deleted||!row.doc){hasRemote=true;break;}
           try {
             const doc=this.remote.validateIncoming?await this.remote.validateIncoming(row.doc):validateDocument(row.doc);

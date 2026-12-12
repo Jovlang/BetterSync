@@ -1,3 +1,4 @@
+import {fileId,revision} from './encrypted-protocol';
 import type {TransferTimings} from './transfer-timings';
 import type {LocalSyncState} from './types';
 import {hash,syncPath} from './paths';
@@ -26,10 +27,11 @@ export function validState(v:unknown):v is LocalSyncState {
         &&path!==b.movedTo&&path.endsWith('/')===b.movedTo.endsWith('/'))
       &&(b.retainedDirectory===undefined||b.retainedDirectory===true&&b.hash===null&&path.endsWith('/')))
     &&object(v.incoming)&&Object.values(v.incoming).every(i=>object(i)&&object(i.doc)&&(i.expected===null||typeof i.expected==='string'))
+    &&(v.pendingFetch===undefined||object(v.pendingFetch)&&Object.entries(v.pendingFetch).every(([id,rev])=>fileId(id)&&revision(rev)))
     &&['outgoing','transfers','rejected'].every(k=>v[k]===undefined||object(v[k]));
 }
 const fresh=(s:LocalSyncState)=>!s.initialized&&!s.setup&&s.lastSequence===0
-  &&[s.files,s.incoming,s.outgoing,s.transfers,s.rejected].every(map=>!map||Object.keys(map).length===0);
+  &&[s.files,s.incoming,s.outgoing,s.transfers,s.rejected,s.pendingFetch].every(map=>!map||Object.keys(map).length===0);
 
 function decode(raw:string):Snapshot|null {
   try {
