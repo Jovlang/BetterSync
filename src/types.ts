@@ -60,13 +60,14 @@ export interface TransferContext {
   log(event:string):void;
 }
 export interface FileInspection {size:number;raw:string;digest:string}
+export type ConflictState = Pick<LocalSyncState,'clientId'|'files'|'incoming'|'outgoing'>;
 export interface BinaryStaging {
   sweep?(owned:ReadonlySet<string>):Promise<void>;
   reset(id:string):Promise<void>;append(id:string,bytes:ArrayBuffer):Promise<void>;
   read(id:string):Promise<ArrayBuffer>;readText(id:string):Promise<string>;
   size(id:string):Promise<number|null>;inspect(id:string):Promise<FileInspection>;remove(id:string):Promise<void>;
-  install(path:string,id:string,expected:string|null,digest:string,mtime:number,clientId:string):Promise<{matched:boolean;conflicts:string[]}>;
-  deleteLocal(path:string,expected:string|null,clientId:string):Promise<string[]>;
+  install(path:string,id:string,expected:string|null,digest:string,mtime:number,state:ConflictState):Promise<{matched:boolean;conflicts:string[]}>;
+  deleteLocal(path:string,expected:string|null,state:ConflictState):Promise<string[]>;
 }
 export interface VaultClient {
   timing?:import('./transfer-timings').TransferTimings;

@@ -458,7 +458,7 @@ export class SyncEngine {
         stage='local-recovery';
         await this.transfers.stage(stage);
         await this.vault.recoverIncoming?.(path,expected,async content=>{
-          this.dirty.add(await preserveConflict(this.vault,path,content,state.clientId));
+          this.dirty.add(await preserveConflict(this.vault,path,content,state));
           this.hadConflict=true;
           this.ui.notice(`Sync conflict in ${path}. Both versions were kept.`);
         });
@@ -470,7 +470,7 @@ export class SyncEngine {
           stage='conflict-preservation';
           await this.transfers.stage(stage);
           if(local!==null) {
-            const copy=await preserveConflict(this.vault,path,local,state.clientId);
+            const copy=await preserveConflict(this.vault,path,local,state);
             this.dirty.add(copy);
           }
           this.hadConflict=true;

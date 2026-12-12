@@ -230,8 +230,8 @@ test('staged attachment operations also keep recovery moves out of the rename st
   const original=Uint8Array.of(1).buffer,replacement=Uint8Array.of(2).buffer;
   b.fs.edit(path,[1]);b.fs.links.set('Canvas node',path);
   await b.vault.staging.reset(id);await b.vault.staging.append(id,replacement);
-  assert.deepEqual(await b.vault.staging.install(path,id,hash(original),hash(replacement)!,0,'test'),{matched:true,conflicts:[]});
-  assert.deepEqual(await b.vault.staging.deleteLocal(path,hash(replacement),'test'),[]);
+  assert.deepEqual(await b.vault.staging.install(path,id,hash(original),hash(replacement)!,0,freshState('test')),{matched:true,conflicts:[]});
+  assert.deepEqual(await b.vault.staging.deleteLocal(path,hash(replacement),freshState('test')),[]);
   assert.equal(await b.vault.read(path),null);
   assert.equal(b.fs.links.get('Canvas node'),path);
   assert.deepEqual(b.fs.events,[{kind:'remove',path},{kind:'remove',path}]);
@@ -244,7 +244,7 @@ test('an unsupported host leaves the original attachment and recovery state unto
   b.fs.edit(path,[1]);
   Reflect.deleteProperty(b.fs.adapter,'reconcileInternalFile');
   await b.vault.staging.reset(id);await b.vault.staging.append(id,replacement);
-  await assert.rejects(b.vault.staging.install(path,id,hash(original),hash(replacement)!,0,'test'),/cannot safely capture/);
+  await assert.rejects(b.vault.staging.install(path,id,hash(original),hash(replacement)!,0,freshState('test')),/cannot safely capture/);
   assert.equal(encodeBinary(await b.vault.read(path) as ArrayBuffer),'AQ==');
   assert.equal(b.fs.entries.has('.trash/bettersync/'+hash(path)),false);
   assert.deepEqual(b.fs.events,[]);

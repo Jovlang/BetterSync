@@ -1,7 +1,8 @@
+import {conflictCandidates} from './conflict-handler';
 import type {TransferTimings} from './transfer-timings';
 import {FileSystemAdapter, TFile, MarkdownView, Platform, type App} from 'obsidian';
 import {hash, hashAsync, rawHashAsync, markdown, syncPath, MAX_FILE_BYTES, decodeBinary, validateContent} from './paths';
-import type {VaultClient, Content, BinaryStaging, FileInspection, LocalContentMatch} from './types';
+import type {VaultClient, Content, ConflictState, BinaryStaging, FileInspection, LocalContentMatch} from './types';
 // Obsidian's desktop and Capacitor adapters both use this queue and reconcile
 // method for trashLocal. Unlike rename(), that means a removal is not a rename
 // of an indexed vault file. There is no public trash API with a fixed destination.
@@ -108,14 +109,11 @@ export class ObsidianVault implements VaultClient {
     size:async id=>(await this.stat(this.stagePath(id)))?.size??null,
     inspect:async id=>this.inspectStage(id),
     remove:async id=>{const p=this.stagePath(id);if(await this.app.vault.adapter.exists(p))await this.app.vault.adapter.remove(p);},
-    install:async(path,id,expected,digest,mtime,client)=>this.installStaged(path,id,expected,digest,mtime,client),
-    deleteLocal:async(path,expected,client)=>this.deleteStaged(path,expected,client)
+    install:async(path,id,expected,digest,mtime,state)=>this.installStaged(path,id,expected,digest,mtime,state),
+    deleteLocal:async(path,expected,state)=>this.deleteStaged(path,expected,state)
   };
-  private async preserveDisk(path:string,source:string,digest:string,client:string):Promise<string> {
-    const dot=path.lastIndexOf('.'),ext=dot>path.lastIndexOf('/')?path.slice(dot):'',stem=ext?path.slice(0,-ext.length):path;
-    const name=stem+'.sync-conflict-'+client.slice(0,8)+'-'+digest.slice(0,24);
-    for(let i=0;i<100;i++) {
-      const candidate=name+(i?'-'+i:'')+ext;
+  private async preserveDisk(path:string,source:string,digest:string,state:ConflictState):Promise<string> {
+    for(const candidate of conflictCandidates(path,digest,state)) {
       if(await this.app.vault.adapter.exists(candidate)) {if((await this.installedDigest(candidate))===digest)return candidate;continue;}
       await this.parents(candidate);
       try {await this.copy(source,candidate);}
@@ -124,7 +122,7 @@ export class ObsidianVault implements VaultClient {
     }
     throw new Error('Could not preserve conflict.');
   }
-  private async installStaged(path:string,id:string,expected:string|null,digest:string,mtime:number,client:string) {
+  private async installStaged(path:string,id:string,expected:string|null,digest:string,mtime:number,state:ConflictState) {
     if(!this.isAllowed(path)||markdown(path)||path.endsWith('/'))throw new Error('Unsupported staged destination.');
     const a=this.app.vault.adapter,backup=this.recoveryPath(path),conflicts:string[]=[];
     if(await this.aliasesLocalPath(path))throw new Error('Another spelling occupies this path.');
@@ -132,7 +130,7 @@ export class ObsidianVault implements VaultClient {
     // Recover the captured original before inspecting/accepting the destination.
     if(await a.exists(backup)) {
       const old=await this.installedDigest(backup);
-      if(old!==expected)conflicts.push(await this.preserveDisk(path,backup,old,client));
+      if(old!==expected)conflicts.push(await this.preserveDisk(path,backup,old,state));
       if(!await a.exists(path))await this.copy(backup,path);
       await a.remove(backup);
     }
@@ -142,7 +140,7 @@ export class ObsidianVault implements VaultClient {
     if(stat) {
       await this.captureForRecovery(path,backup);
       const captured=await this.installedDigest(backup);
-      if(captured!==expected)conflicts.push(await this.preserveDisk(path,backup,captured,client));
+      if(captured!==expected)conflicts.push(await this.preserveDisk(path,backup,captured,state));
     }
     try {await this.copy(this.stagePath(id),path);}
     catch(error) {if(error&&typeof error==='object'&&'code' in error&&error.code==='EEXIST')return {matched:false,conflicts};throw error;}
@@ -151,14 +149,14 @@ export class ObsidianVault implements VaultClient {
     if(await a.exists(backup))await a.remove(backup);
     return {matched:true,conflicts};
   }
-  private async deleteStaged(path:string,expected:string|null,client:string):Promise<string[]> {
+  private async deleteStaged(path:string,expected:string|null,state:ConflictState):Promise<string[]> {
     if(!this.isAllowed(path)||markdown(path)||path.endsWith('/'))throw new Error('Unsupported staged deletion.');
     const a=this.app.vault.adapter,backup=this.recoveryPath(path),conflicts:string[]=[];
     await this.parents(backup);
     // A previous replacement or deletion may have captured edits before termination.
     if(await a.exists(backup)) {
       const captured=await this.installedDigest(backup);
-      if(captured!==expected)conflicts.push(await this.preserveDisk(path,backup,captured,client));
+      if(captured!==expected)conflicts.push(await this.preserveDisk(path,backup,captured,state));
       await a.trashLocal(backup);
     }
     if(await this.blockingEntry(path))return conflicts;
@@ -167,7 +165,7 @@ export class ObsidianVault implements VaultClient {
     if(!stat||stat.type!=='file')return conflicts;
     await this.captureForRecovery(path,backup);
     const captured=await this.installedDigest(backup);
-    if(captured!==expected)conflicts.push(await this.preserveDisk(path,backup,captured,client));
+    if(captured!==expected)conflicts.push(await this.preserveDisk(path,backup,captured,state));
     await a.trashLocal(backup);
     // Any new file created at the original path stays dirty for the next cycle.
     return conflicts;

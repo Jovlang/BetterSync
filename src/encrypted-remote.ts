@@ -232,7 +232,7 @@ export class EncryptedRemote implements Remote {
     if(!stage)throw new SyncFailure('configuration','Safe attachment staging is unavailable. Update Obsidian to 1.12.3 or later.');
     if(m.deleted) {
       await ctx.stage(doc.path,'local-write');
-      return {digest:null,conflicts:await stage.deleteLocal(doc.path,operation.expected,ctx.store.state.clientId)};
+      return {digest:null,conflicts:await stage.deleteLocal(doc.path,operation.expected,ctx.store.state)};
     }
     let s=operation.staged;
     if(s&&(s.id!==m.version||!Number.isInteger(s.next)||s.next<0||s.next>m.chunks.length||
@@ -296,12 +296,12 @@ export class EncryptedRemote implements Remote {
       for(let i=0;i<8;i++) {
         const local=await ctx.vault.read(doc.path),current=await hashAsync(local);
         if(current===digest)return {digest:digest!,conflicts};
-        if(current!==operation.expected&&local!==null)conflicts.push(await preserveConflict(ctx.vault,doc.path,local,ctx.store.state.clientId));
+        if(current!==operation.expected&&local!==null)conflicts.push(await preserveConflict(ctx.vault,doc.path,local,ctx.store.state));
         if(await ctx.vault.compareAndSet(doc.path,current,desired,m.mtime))return {digest:digest!,conflicts};
       }
     } else {
       for(let i=0;i<8;i++) {
-        const result=await this.timed('install',()=>stage.install(doc.path,stageId,operation.expected,verified.digest,m.mtime,ctx.store.state.clientId));conflicts.push(...result.conflicts);
+        const result=await this.timed('install',()=>stage.install(doc.path,stageId,operation.expected,verified.digest,m.mtime,ctx.store.state));conflicts.push(...result.conflicts);
         if(result.matched)return {digest:verified.digest,conflicts};
       }
     }
