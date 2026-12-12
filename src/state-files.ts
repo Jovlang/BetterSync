@@ -1,6 +1,6 @@
 import type {TransferTimings} from './transfer-timings';
 import type {LocalSyncState} from './types';
-import {hash} from './paths';
+import {hash,syncPath} from './paths';
 
 export type StateReference=Pick<LocalSyncState,'clientId'|'binding'>;
 type Storage={
@@ -22,6 +22,8 @@ export function validState(v:unknown):v is LocalSyncState {
     &&(typeof v.lastSequence==='string'||Number.isFinite(v.lastSequence))
     &&object(v.files)&&Object.entries(v.files).every(([path,b])=>object(b)&&identity(b.rev)
       &&(b.hash===null||typeof b.hash==='string')
+      &&(b.movedTo===undefined||b.hash!==null&&identity(b.movedTo)&&syncPath(b.movedTo)
+        &&path!==b.movedTo&&path.endsWith('/')===b.movedTo.endsWith('/'))
       &&(b.retainedDirectory===undefined||b.retainedDirectory===true&&b.hash===null&&path.endsWith('/')))
     &&object(v.incoming)&&Object.values(v.incoming).every(i=>object(i)&&object(i.doc)&&(i.expected===null||typeof i.expected==='string'))
     &&['outgoing','transfers','rejected'].every(k=>v[k]===undefined||object(v[k]));

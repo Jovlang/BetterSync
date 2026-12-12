@@ -98,11 +98,10 @@ export default class BetterSync extends Plugin {
       for(const path of Object.keys(this.state?.files??{})) if(path.startsWith(file.path+'/')) change(path);
     }));
     this.registerEvent(this.app.vault.on('rename',(file,oldPath)=>{
-      change(oldPath+(file instanceof TFolder?'/':''));change(entry(file));
-      // A folder rename changes the paths of its descendant notes without
-      // necessarily emitting one event for each child on every platform.
-      for(const path of Object.keys(this.state?.files??{})) if(path.startsWith(oldPath+'/')) change(path);
-      for(const note of this.app.vault.getAllLoadedFiles()) if(note.path.startsWith(file.path+'/')) change(entry(note));
+      void this.engine?.renamed(oldPath+(file instanceof TFolder?'/':''),entry(file)).catch(()=>this.setStatus('Sync error'));
+      // The engine follows synced descendants. Also enqueue new, unsynced children.
+      if(file instanceof TFolder)for(const note of this.app.vault.getAllLoadedFiles())
+        if(note.path.startsWith(file.path+'/'))change(entry(note));
     }));
     this.registerDomEvent(document,'visibilitychange',()=>{if(!document.hidden) void this.resume();});
     this.registerDomEvent(window,'online',()=>void this.resume());

@@ -27,6 +27,9 @@ export class SyncEngine {
   private cycleRetry?:ReturnType<typeof nextRetry>;
   private hadConflict = false;
   private deletionBatch:DeletionBatch=new Map();
+  private renameGeneration=0;
+  private missingByHash=new Map<string,string[]>();
+  private confirmedUploads=new Set<string>();
   private approvedDeletions?:DeletionBatch;
   private deletionReview?:DeletionBatch;
   private deletionDialog?:AbortController;
@@ -36,6 +39,7 @@ export class SyncEngine {
     remote.observeTransfer?.((stage,size)=>this.transfers.stage(stage,size));
     remote.bindTransfer?.({vault,store,stage:(path,stage,size)=>this.stageFor(path,stage,size),
       sending:(path,deleted)=>this.ui.activity?.({type:'send',path,deleted}),
+      uploadDigest:(path,digest)=>this.matchMove(path,digest),
       allowDeletion:(path,rev)=>this.allowDeletion(path,rev),
       progress:(path,done,total)=>{
         const sample=remote.timing?.active;
@@ -141,6 +145,44 @@ export class SyncEngine {
     // Events enqueue work without concurrent whole-file reads.
     this.dirty.add(path);
   }
+  // A rename is still a create and a tombstone. Keep their ordering on the
+  // source revision so a newer remote revision never inherits an old move.
+  async renamed(from:string,to:string):Promise<void> {
+    if(this.stopped)return;
+    this.renameGeneration++;
+    if(this.ownsPath(from))this.dirty.add(from);
+    if(this.ownsPath(to))this.dirty.add(to);
+    const folder=from.endsWith('/');
+    let changed=false;
+    for(const [source,base] of Object.entries(this.store.state.files)) {
+      const current=base.movedTo??source;
+      if(base.hash===null||!(current===from||folder&&current.startsWith(from)))continue;
+      const target=to+current.slice(from.length);
+      if(target===source||!this.ownsPath(target))delete base.movedTo;
+      else {
+        base.movedTo=target;
+        this.confirmedUploads.delete(target);
+        this.dirty.add(target);
+      }
+      this.dirty.add(source);
+      changed=true;
+    }
+    if(changed)await this.store.save();
+  }
+  // No event is available after a move while Obsidian was closed. Reuse the
+  // upload hash, avoiding another whole-file read on mobile.
+  private async matchMove(path:string,digest:string):Promise<void> {
+    const state=this.store.state;
+    if(state.files[path]?.hash!=null||path.endsWith('/')||this.deletionBatch.has(path))return;
+    const sources=this.missingByHash.get(digest);
+    if(!sources)return;
+    this.missingByHash.delete(digest);
+    for(const source of sources) {
+      const base=state.files[source];
+      if(base&&!base.movedTo)base.movedTo=path;
+    }
+    await this.store.save();
+  }
   async retry():Promise<void> {
     await this.running;
     for(const path of await this.transfers.retry())if(this.ownsPath(path))this.dirty.add(path);
@@ -157,16 +199,24 @@ export class SyncEngine {
       await this.tick();
     } finally {this.deletionDialog=undefined;}
   }
-  private async scanDeletions():Promise<DeletionBatch> {
+  private async scanDeletions(generation:number):Promise<DeletionBatch> {
     const state=this.store.state,missing=new Map<string,string>();
     if(!state.initialized)return missing;
     const fallback=this.vault.inventoryHas ? undefined : new Set(await this.vault.listFiles());
     const present=(path:string)=>fallback ? fallback.has(path) : this.vault.inventoryHas!(path);
-    let knownFiles=0,missingFiles=0;
+    let knownFiles=0,missingFiles=0,changed=false;
     for(const [path,base] of Object.entries(state.files)) {
       if(base.hash===null || !this.ownsPath(path))continue;
       const file=!path.endsWith('/');
       if(file)knownFiles++;
+      if(base.movedTo&&generation===this.renameGeneration&&!this.vault.inventoryErrors?.size) {
+        // Restoring the source cancels the move. Removing the destination
+        // before it syncs turns the original move into an ordinary deletion.
+        if(present(path)||!this.ownsPath(base.movedTo)||!present(base.movedTo)&&!state.incoming[base.movedTo]) {
+          delete base.movedTo;
+          changed=true;
+        } else this.dirty.add(base.movedTo);
+      }
       if(this.vault.inventoryUnavailable?.(path)||present(path))continue;
       missing.set(path,base.rev);
       if(file)missingFiles++;
@@ -177,6 +227,7 @@ export class SyncEngine {
       await this.store.save();
       this.showDeletionHold('Many known files are missing. Deletions are paused until reviewed.');
     }
+    if(changed)await this.store.save();
     return missing;
   }
   private async prepareDeletions(missing:DeletionBatch):Promise<boolean> {
@@ -207,6 +258,8 @@ export class SyncEngine {
     this.ui.activity?.({type:'issue',scope:'deletions',failure});
   }
   private allowDeletion(path:string,rev:string|undefined):boolean {
+    const target=this.store.state.files[path]?.movedTo;
+    if(target&&!this.confirmedUploads.has(target))return false;
     return !this.stopped&&!this.vault.inventoryErrors?.size&&rev!==undefined&&this.deletionBatch.get(path)===rev
       &&(!this.store.state.deletionHold||this.approvedDeletions?.get(path)===rev);
   }
@@ -218,6 +271,7 @@ export class SyncEngine {
   }
   private async cycle():Promise<void> {
     this.deletionBatch=new Map();this.deletionReview=undefined;
+    this.missingByHash.clear();this.confirmedUploads.clear();
     this.ui.status('Syncing…');
     try {
       const state=this.store.state;
@@ -229,7 +283,7 @@ export class SyncEngine {
         await this.store.save();
       }
       if(this.store.needsSave)await this.store.save();
-      const inventoryStart=performance.now();
+      const inventoryStart=performance.now(),generation=this.renameGeneration;
       for(const path of await this.vault.scanChanges?.(this.fullScan)??[])if(this.ownsPath(path))this.dirty.add(path);
       this.inventoryMs=performance.now()-inventoryStart;
       this.fullScan=false;
@@ -239,7 +293,7 @@ export class SyncEngine {
       if(!this.store.state.initialized) {
         if(!await this.initialize()) return;
       }
-      const missing=await this.scanDeletions();
+      const missing=await this.scanDeletions(generation);
       let failed=!!inventoryErrors?.size;
       if(this.remote.uploadLocal && this.vault.staging?.sweep && Date.now()>=this.nextStageSweep) {
         const owned=new Set<string>();
@@ -292,10 +346,28 @@ export class SyncEngine {
       this.showRejected();
       if(!caughtUp) {this.ui.status(failed?'Sync error':'Syncing…');return;}
       const deletionsHeld=await this.prepareDeletions(missing);
-      for(const path of [...this.dirty]) {
+      for(const path of this.deletionBatch.keys()) {
+        const base=state.files[path]!;
+        if(!path.endsWith('/')&&base.hash!==null&&!base.movedTo) {
+          const sources=this.missingByHash.get(base.hash)??[];
+          sources.push(path);
+          this.missingByHash.set(base.hash,sources);
+        }
+      }
+      // Publish live entries first. A failed child also keeps the old parent
+      // directories live, so peers never have to remove a nonempty folder.
+      const live:string[]=[],removed:string[]=[];
+      for(const path of this.dirty)(this.deletionBatch.has(path)?removed:live).push(path);
+      removed.sort((a,b)=>b.length-a.length);
+      const heldParents=new Set<string>();
+      for(const path of [...live,...removed]) {
         if(this.stopped) return;
         if(this.store.state.incoming[path]||this.vault.inventoryUnavailable?.(path)) continue;
-        if(this.deletionBatch.has(path)&&!this.allowDeletion(path,this.store.state.files[path]?.rev))continue;
+        if(this.deletionBatch.has(path)&&(heldParents.has(path)||!this.allowDeletion(path,state.files[path]?.rev))) {
+          const parent=path.replace(/\/$/,'').lastIndexOf('/');
+          if(parent>=0)heldParents.add(path.slice(0,parent+1));
+          continue;
+        }
         const id=this.remote.identity ? await this.remote.identity(path) : documentId(path);
         if(Object.hasOwn(this.store.state.rejected??{},id)) {failed=true;continue;}
         this.dirty.delete(path);
@@ -420,6 +492,17 @@ export class SyncEngine {
       return this.store.state.incoming[path] ? undefined : true;
     },size);
   }
+  private async queueConflict(path:string,copy:string):Promise<void> {
+    this.dirty.add(copy);
+    // If the destination was occupied, the conflict copy now holds the moved
+    // bytes. Confirming the unrelated server version must not free the source.
+    let changed=false;
+    for(const base of Object.values(this.store.state.files))if(base.movedTo===path) {
+      base.movedTo=copy;
+      changed=true;
+    }
+    if(changed)await this.store.save();
+  }
   private async applyIncoming(path:string):Promise<void> {
     // Bounded diagnostic stages: never log the path, payload, raw exception or key.
     let stage='journal-validation';
@@ -437,7 +520,7 @@ export class SyncEngine {
       const applied=await this.remote.applyLocal?.(doc,operation);
       if(applied==='superseded')return;
       if(applied) {
-        for(const copy of applied.conflicts)this.dirty.add(copy);
+        for(const copy of applied.conflicts)await this.queueConflict(path,copy);
         if(applied.conflicts.length){this.hadConflict=true;this.ui.notice('Sync conflict. Both versions were kept.');}
         try {await this.accept(doc,applied.digest);}
         finally {
@@ -458,7 +541,7 @@ export class SyncEngine {
         stage='local-recovery';
         await this.transfers.stage(stage);
         await this.vault.recoverIncoming?.(path,expected,async content=>{
-          this.dirty.add(await preserveConflict(this.vault,path,content,state));
+          await this.queueConflict(path,await preserveConflict(this.vault,path,content,state));
           this.hadConflict=true;
           this.ui.notice(`Sync conflict in ${path}. Both versions were kept.`);
         });
@@ -471,7 +554,7 @@ export class SyncEngine {
           await this.transfers.stage(stage);
           if(local!==null) {
             const copy=await preserveConflict(this.vault,path,local,state);
-            this.dirty.add(copy);
+            await this.queueConflict(path,copy);
           }
           this.hadConflict=true;
           this.ui.notice(`Sync conflict in ${path}. Both versions were kept.`);
@@ -510,6 +593,7 @@ export class SyncEngine {
     return this.track(path,'upload',async()=>{
       let result:boolean|undefined;
       await this.transfers.run(path,'upload',async()=>{result=await this.pushContent(path);},size);
+      if(result!==undefined&&this.store.state.files[path]?.hash!=null)this.confirmedUploads.add(path);
       return result;
     },size??undefined);
   }
@@ -552,6 +636,7 @@ export class SyncEngine {
       this.dirty.add(path);
       return;
     }
+    if(digest!==null)await this.matchMove(path,digest);
     if(content===null&&!this.allowDeletion(path,base?.rev)){this.dirty.add(path);return;}
     if(content!==null) validateContent(path,content);
     const remote=await this.remote.getDocument(path);

@@ -97,6 +97,7 @@ export class EncryptedRemote implements Remote {
     await ctx.stage(path,'source-hash',content instanceof ArrayBuffer?content.byteLength:undefined);
     const digest=await this.timed('baselineHash',()=>hashAsync(content,this.timing));
     if(digest===(base?.hash??null)) {if(op){delete outgoing[path];await ctx.store.save();}return {kind:'unchanged'};}
+    if(digest!==null)await ctx.uploadDigest?.(path,digest);
     if(content===null&&ctx.allowDeletion?.(path,base?.rev)===false)return {kind:'changed'};
     // Unchanged inventory must not cost a network request per file.
     if(latest===undefined)latest=await this.wire.get(path);

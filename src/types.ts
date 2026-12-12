@@ -2,7 +2,7 @@ export type Sequence = string | number;
 export type Content = string | ArrayBuffer;
 export interface Attachment { stub: true; content_type: string; length: number }
 export interface FileDocument { _id: string; _rev?: string; schema: 1 | 2 | 3; path: string; content?: string; mtime: number; deleted: boolean; size?: number; hash?: string; _attachments?: {content: Attachment}; encrypted?: import('./legacy/encrypted-protocol').EncryptedRecord; manifest?:import('./encrypted-protocol').EncryptedRecord }
-export interface Baseline { rev: string; hash: string | null; retainedDirectory?: true }
+export interface Baseline { rev: string; hash: string | null; retainedDirectory?: true; movedTo?: string }
 export interface Incoming { doc: FileDocument; expected: string | null; staged?:import('./encrypted-protocol').StagedDownload }
 export interface TransferAttempt {
   direction: 'upload' | 'download'; stage: string; size?: number;
@@ -55,6 +55,7 @@ export interface TransferContext {
   stage(path:string,stage:string,size?:number):Promise<void>;
   progress?(path:string,done:number,total:number):void;
   sending?(path:string,deleted:boolean):void;
+  uploadDigest?(path:string,digest:string):Promise<void>;
   allowDeletion?(path:string,revision:string|undefined):boolean;
   stopped():boolean;
   log(event:string):void;
